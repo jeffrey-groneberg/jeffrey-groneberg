@@ -1,7 +1,14 @@
 <div align="center">
 
-<img src="assets/header.gif" alt="Jeffrey Groneberg" width="840"/>
+<a href="https://jeffrey-groneberg.de/"><picture><source media="(prefers-reduced-motion: reduce)" srcset="assets/room-still.jpg"><img src="assets/room.gif" width="840" alt="Animated tour of my website, jeffrey-groneberg.de, a hand-painted 1990s room at night. It asks: Want to really get to know me? Don’t just read my résumé. Play it. The lantern and the PC switch on (I build AI agents and multi-agent systems on Azure), a cartridge goes into the console and the CRT TV boots my career quest (Pick a cartridge. Play my career), GRIMBYTE calls from the PC, and my AI agent answers “What are his highlights?” on the PC (Ask my AI agent about me. A small language model, right in your browser). It ends: Step into my room, jeffrey-groneberg.de."></picture></a>
 
+# Jeffrey Groneberg
+
+### [Step into my room → jeffrey-groneberg.de](https://jeffrey-groneberg.de/)
+
+Prefer plain text? [Read the résumé](https://jeffrey-groneberg.de/facts.html).
+
+[![jeffrey-groneberg.de](https://img.shields.io/badge/jeffrey--groneberg.de-fc4f6f?style=for-the-badge)](https://jeffrey-groneberg.de/)
 [![LinkedIn](https://img.shields.io/badge/LinkedIn-0A66C2?style=for-the-badge&logo=linkedin&logoColor=white)](https://www.linkedin.com/in/jeffrey-groneberg-84b47412)
 [![GitHub](https://img.shields.io/badge/GitHub-181717?style=for-the-badge&logo=github&logoColor=white)](https://github.com/jeffrey-groneberg)
 [![Credly](https://img.shields.io/badge/Credly-FF6B00?style=for-the-badge&logo=credly&logoColor=white)](https://www.credly.com/badges/42725564-7918-49a9-9047-c1e2160b4923/linked_in_profile)

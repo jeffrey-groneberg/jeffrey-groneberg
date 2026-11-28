@@ -1,0 +1,912 @@
+#!/usr/bin/env node
+// Films the live room at https://jeffrey-groneberg.de/ and cuts it into the hero at the top of the profile README:
+// assets/room.gif, an 840×470 advert that loops, and assets/room-still.jpg, its poster for visitors who prefer reduced
+// motion.
+//
+// Needs Node 22+, Playwright with its Chromium (npm install -g playwright && npx playwright install chromium), and
+// ffmpeg, gifski and exiftool on PATH (brew install ffmpeg gifski exiftool). The GRIMBYTE scene runs AGENT.EXE's
+// language model on the graphics card (WebGPU), so it needs a computer with a GPU, and it downloads the model (about
+// 1.1 GB) into a fresh browser profile on every run.
+//
+//   node scripts/room-gif/make.mjs                    film, compose and encode
+//   node scripts/room-gif/make.mjs compose encode     again from the last run's frames (kept in $TMPDIR/room-gif)
+//   node scripts/room-gif/make.mjs film --only=call   film one scene again: room, call or agent
+//
+// Each scene opens the room in a fresh browser profile, silent: the room starts with both sound switches off under
+// automation, and warp.js stubs speech. The HUD's buttons are hidden; the name block stays. warp.js slows the page's
+// clock down while a scene is filmed, so every frame is taken at its exact moment however long the machine needs to
+// draw it. Before anything is filmed, every caption is checked against the live site's own words, and GRIMBYTE's
+// answer is checked against the résumé before it is used.
+
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import zlib from "node:zlib";
+import { once } from "node:events";
+import { spawn, execFileSync } from "node:child_process";
+import { createRequire } from "node:module";
+import { fileURLToPath } from "node:url";
+
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+const ROOT = path.resolve(HERE, "../..");
+const SITE = "https://jeffrey-groneberg.de/";
+const GIF = path.join(ROOT, "assets/room.gif");
+const STILL = path.join(ROOT, "assets/room-still.jpg");
+const W = 840;
+const H = 470;
+const FPS = 20;
+const VIEW = { width: 1600, height: 900 };
+// a scene keeps the frame nearest to every 25 ms of its own time (40 fps), so it can also be played at twice its speed
+const GRID = 25;
+const WORK = process.env.ROOM_GIF_WORK || path.join(os.tmpdir(), "room-gif");
+
+const argv = process.argv.slice(2);
+const named = argv.filter((a) => !a.startsWith("--"));
+const STEPS = new Set(named.length ? named : ["film", "compose", "encode"]);
+const ONLY = argv.find((a) => a.startsWith("--only="))?.slice(7).split(",");
+
+const die = (msg) => {
+  console.error(msg);
+  process.exit(1);
+};
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const log = (...a) => console.log(...a);
+
+// ------------------------------------------------------------------ the copy
+// Every line the GIF shows. `from` names the live file that says it in its own words; check() stops the run when one
+// is gone. The hook and the call to action ask and invite; they state no fact.
+const COPY = {
+  hook: { lines: ["Want to really", "get to know me?"], sub: "Don't just read my résumé. Play it." },
+  room: {
+    lines: ["I build AI agents and", "multi-agent systems on Azure."],
+    from: [
+      ["index.html", "I build AI agents and multi-agent systems on Azure"],
+      ["facts.html", "I build AI agents and multi-agent systems on Azure"],
+    ],
+  },
+  cart: {
+    main: "Pick a cartridge.",
+    main2: "Play my career.",
+    from: [
+      ["index.html", "Pick a cartridge"],
+      ["index.html", "play my career"],
+    ],
+  },
+  agent: {
+    kick: "AGENT.EXE",
+    main: "Ask my AI agent about me.",
+    sub: "A small language model, right in your browser.",
+    from: [
+      ["agent.js", "answers your questions about Jeffrey"],
+      ["agent.js", "runs a small language model and two search models in your browser"],
+    ],
+  },
+  end: { kick: "Jeffrey Groneberg", main: "Step into my room", url: "jeffrey-groneberg.de" },
+};
+// asked on the PC: one of the questions AGENT.EXE itself suggests (its question bank ships only questions that passed
+// its evals)
+const QUESTION = "What are his highlights?";
+// the call GRIMBYTE makes from the room's monitor
+const CALL = "know";
+
+const PAGES = {
+  "index.html": SITE,
+  "facts.html": `${SITE}facts.html`,
+  "agent.js": `${SITE}assets/js/dos/agent.js`,
+  "pc-calls.js": `${SITE}assets/js/pc-calls.js`,
+  "index.json": `${SITE}assets/agent/index.json`,
+};
+
+async function fetchText(url) {
+  const r = await fetch(url, { headers: { "cache-control": "no-cache" } });
+  if (!r.ok) die(`${url}: HTTP ${r.status}`);
+  return r.text();
+}
+
+// the site's own words behind every caption, the question and the call
+async function check() {
+  const text = {};
+  for (const [name, url] of Object.entries(PAGES)) text[name] = await fetchText(url);
+  const flat = (s) => s.replace(/&amp;/g, "&").replace(/\s+/g, " ");
+  const missing = [];
+  for (const [id, c] of Object.entries(COPY)) for (const [file, words] of c.from || []) if (!flat(text[file]).includes(words)) missing.push(`${id}: "${words}" in ${file}`);
+  if (!JSON.parse(text["index.json"]).candidates?.some((c) => c.q === QUESTION)) missing.push(`AGENT.EXE's question bank no longer has "${QUESTION}"`);
+  if (!new RegExp(`id: "${CALL}"`).test(text["pc-calls.js"])) missing.push(`GRIMBYTE has no call "${CALL}" (pc-calls.js)`);
+  if (missing.length) die(`The site no longer says what the GIF claims:\n  ${missing.join("\n  ")}`);
+  log("copy: every caption is on the live site");
+  return text;
+}
+
+// ------------------------------------------------------------------ tools
+function playwright() {
+  const req = createRequire(import.meta.url);
+  try {
+    return req("playwright");
+  } catch {
+    try {
+      const root = execFileSync("npm", ["root", "-g"], { encoding: "utf8" }).trim();
+      return req(req.resolve("playwright", { paths: [root] }));
+    } catch {
+      die("Playwright is missing: npm install -g playwright && npx playwright install chromium");
+    }
+  }
+}
+
+function needTools(...tools) {
+  for (const t of tools) {
+    try {
+      execFileSync("sh", ["-c", `command -v ${t}`], { stdio: "ignore" });
+    } catch {
+      die(`${t} is missing on PATH (brew install ${t})`);
+    }
+  }
+}
+
+// ------------------------------------------------------------------ the camera
+const GPU = ["--enable-gpu", "--enable-unsafe-webgpu", "--ignore-gpu-blocklist", ...(process.platform === "darwin" ? ["--use-angle=metal"] : [])];
+// the HUD's buttons, its hint line and the secrets' toasts; the name block stays
+const HIDE = ".hud .pills, .hud-bottom, .toast, .skip { visibility: hidden !important; } :focus, :focus-visible { outline: none !important; }";
+
+// a region of the room in CSS px, filmed 2× (W×H) and cut down to W×H; the time code sits in the 3 px above it
+function framing({ x, y, w }) {
+  const dpr = (2 * W) / w;
+  const h = (w * H) / W;
+  return { dpr, clip: { x, y: y - 3, width: w, height: h + 3 + 1 / dpr }, top: Math.round(3 * dpr) };
+}
+
+async function openRoom(pw, { dpr, hash = "" }) {
+  const profile = fs.mkdtempSync(path.join(os.tmpdir(), "room-gif-profile-"));
+  const ctx = await pw.chromium.launchPersistentContext(profile, {
+    channel: "chromium",
+    headless: true,
+    args: ["--mute-audio", "--autoplay-policy=user-gesture-required", ...GPU],
+    viewport: VIEW,
+    deviceScaleFactor: dpr,
+    colorScheme: "dark",
+    reducedMotion: "no-preference",
+  });
+  await ctx.addInitScript({ path: path.join(HERE, "warp.js") });
+  const page = ctx.pages()[0] || (await ctx.newPage());
+  const problems = [];
+  page.on("pageerror", (e) => problems.push(`script error: ${e.message}`));
+  page.on("response", (r) => r.status() >= 400 && problems.push(`${r.status()} ${r.url()}`));
+  await page.goto(SITE + hash, { waitUntil: "load" });
+  await page.waitForFunction(() => !document.body.classList.contains("is-loading"), null, { timeout: 120000 });
+  await page.addStyleTag({ content: HIDE });
+  await page.evaluate(async () => {
+    await document.fonts.ready;
+    await Promise.all([...document.images].map((i) => i.decode().catch(() => {})));
+  });
+  const cdp = await ctx.newCDPSession(page);
+  await cdp.send("Animation.enable");
+  const close = async () => {
+    await ctx.close();
+    fs.rmSync(profile, { recursive: true, force: true });
+  };
+  // a scene whose page logged a script error or failed to load a file is thrown away, not kept for the cut; one struck
+  // by lightning (a full-room flash that reads as a glitch in a GIF) is filmed again
+  const done = async (film, { lightning = true } = {}) => {
+    await close();
+    if (problems.length) {
+      fs.rmSync(film.dir, { recursive: true, force: true });
+      die(`${film.name}: the room did not run cleanly, so its frames were thrown away:\n  ${problems.join("\n  ")}`);
+    }
+    if (lightning && film.flashes) {
+      fs.rmSync(film.dir, { recursive: true, force: true });
+      throw new Struck(film.name);
+    }
+  };
+  return { ctx, page, cdp, problems, close, done };
+}
+class Struck extends Error {}
+
+// the time code warp.js paints: 32 cells of 4 CSS px, white for 1, the virtual time in tenths of a millisecond
+function readTimecode(png, dpr) {
+  let off = 8;
+  let w = 0;
+  let type = 0;
+  const idat = [];
+  let size = 0;
+  while (off < png.length && size < 262144) {
+    const len = png.readUInt32BE(off);
+    const kind = png.toString("latin1", off + 4, off + 8);
+    if (kind === "IHDR") {
+      w = png.readUInt32BE(off + 8);
+      if (png[off + 16] !== 8) return null;
+      type = png[off + 17];
+    } else if (kind === "IDAT") {
+      idat.push(png.subarray(off + 8, off + 8 + len));
+      size += len;
+    } else if (kind === "IEND") break;
+    off += 12 + len;
+  }
+  const bpp = { 0: 1, 2: 3, 4: 2, 6: 4 }[type];
+  if (!w || !bpp) return null;
+  const stride = w * bpp;
+  const row = Math.floor(dpr);
+  let raw;
+  try {
+    raw = zlib.inflateSync(Buffer.concat(idat), { finishFlush: zlib.constants.Z_SYNC_FLUSH });
+  } catch {
+    return null;
+  }
+  if (raw.length < (row + 1) * (stride + 1)) return null;
+  let prev = Buffer.alloc(stride);
+  let cur = prev;
+  for (let r = 0; r <= row; r++) {
+    const f = raw[r * (stride + 1)];
+    const line = raw.subarray(r * (stride + 1) + 1, (r + 1) * (stride + 1));
+    cur = Buffer.alloc(stride);
+    for (let i = 0; i < stride; i++) {
+      const a = i >= bpp ? cur[i - bpp] : 0;
+      const b = prev[i];
+      const c = i >= bpp ? prev[i - bpp] : 0;
+      let p = 0;
+      if (f === 1) p = a;
+      else if (f === 2) p = b;
+      else if (f === 3) p = (a + b) >> 1;
+      else if (f === 4) {
+        const q = a + b - c;
+        const pa = Math.abs(q - a);
+        const pb = Math.abs(q - b);
+        const pc = Math.abs(q - c);
+        p = pa <= pb && pa <= pc ? a : pb <= pc ? b : c;
+      }
+      cur[i] = (line[i] + p) & 255;
+    }
+    prev = cur;
+  }
+  let v = 0;
+  for (let i = 0; i < 32; i++) {
+    const x = Math.floor((i * 4 + 2) * dpr);
+    const lum = cur[x * bpp];
+    if (lum > 40 && lum < 215) return null;
+    v = v * 2 + (lum >= 128 ? 1 : 0);
+  }
+  return v / 10;
+}
+
+// One scene on film: frames go through ffmpeg (crop away the time code, Lanczos down to W×H) into WORK/<name>/, with
+// times.json holding each frame's moment in ms of the scene's own (virtual) time.
+class Film {
+  constructor(room, name, region) {
+    Object.assign(this, room);
+    this.name = name;
+    Object.assign(this, framing(region));
+    this.dir = path.join(WORK, name);
+    fs.rmSync(this.dir, { recursive: true, force: true });
+    fs.mkdirSync(this.dir, { recursive: true });
+    this.misreads = 0;
+    this.shots = 0;
+  }
+  // the virtual ms since the film started, from this process's clock
+  now() {
+    return this.anchor.v + (performance.now() - this.anchor.r) / this.anchor.k - this.v0;
+  }
+  async speed(k) {
+    const v = await this.page.evaluate((x) => window.__roomgif.warp(x), k);
+    await this.cdp.send("Animation.setPlaybackRate", { playbackRate: 1 / k });
+    this.anchor = { r: performance.now(), v, k };
+    return v;
+  }
+  async roll(k) {
+    await this.page.evaluate(({ x, y }) => window.__roomgif.timecode(x, y), this.clip);
+    await this.page.waitForTimeout(200);
+    this.v0 = await this.speed(k);
+    this.anchor.v = this.v0;
+    this.stopping = false;
+    this.done = this.capture();
+  }
+  // wait until the film's own time reaches t ms
+  async at(t) {
+    const ms = (t - this.now()) * this.anchor.k;
+    if (ms > 0) await sleep(ms);
+  }
+  async cut() {
+    this.stopping = true;
+    await this.done;
+    await this.speed(1);
+    this.flashes = await this.page.evaluate(() => window.__roomgif.flashes());
+    log(`${this.name}: ${this.times.length} frames over ${(this.times.at(-1) / 1000).toFixed(2)} s (${this.shots} shots, ${this.misreads} without a readable time code${this.flashes ? `, ${this.flashes} lightning` : ""})`);
+  }
+  async capture() {
+    const ff = spawn("ffmpeg", ["-loglevel", "error", "-f", "image2pipe", "-c:v", "png", "-i", "-", "-vf", `crop=${2 * W}:${2 * H}:0:${this.top},scale=${W}:${H}:flags=lanczos`, "-start_number", "0", path.join(this.dir, "%05d.png")], { stdio: ["pipe", "inherit", "inherit"] });
+    const times = [];
+    let pending = null;
+    let last = -Infinity;
+    const keep = async (f) => {
+      times.push(Math.round(f.t * 10) / 10);
+      if (!ff.stdin.write(f.png)) await once(ff.stdin, "drain");
+    };
+    while (!this.stopping) {
+      if (this.every) await sleep(Math.max(0, this.every - (performance.now() - (this.shotAt || 0))));
+      this.shotAt = performance.now();
+      const { data } = await this.cdp.send("Page.captureScreenshot", { format: "png", clip: { ...this.clip, scale: this.dpr }, optimizeForSpeed: true });
+      this.shots++;
+      const png = Buffer.from(data, "base64");
+      const est = this.now();
+      let t = readTimecode(png, this.dpr);
+      if (t == null || Math.abs(t - this.v0 - est) > 1000) {
+        this.misreads++;
+        t = est;
+      } else t -= this.v0;
+      if (t <= last) continue;
+      last = t;
+      const slot = Math.round(t / GRID);
+      if (pending && slot === pending.slot) {
+        if (Math.abs(t - slot * GRID) < Math.abs(pending.t - slot * GRID)) pending = { slot, t, png };
+        continue;
+      }
+      if (pending) await keep(pending);
+      pending = { slot, t, png };
+    }
+    if (pending) await keep(pending);
+    ff.stdin.end();
+    const [code] = await once(ff, "close");
+    if (code !== 0) die(`ffmpeg failed on ${this.name}`);
+    this.times = times;
+    fs.writeFileSync(path.join(this.dir, "times.json"), JSON.stringify(times));
+  }
+}
+
+// where the mouse rests between clicks: over the HUD's name, which has no tooltip
+const AWAY = [2, 2];
+
+// a real click at the middle of an element (or at a point inside it), as the visitor's mouse would
+async function clickOn(page, selector, { fx = 0.5, fy = 0.5 } = {}) {
+  const b = await page.locator(selector).first().boundingBox();
+  if (!b) die(`nothing to click: ${selector}`);
+  await page.mouse.click(b.x + b.width * fx, b.y + b.height * fy);
+}
+async function cartridge(page, title) {
+  return page.evaluate((t) => {
+    const b = [...document.querySelectorAll(".crate button")].find((x) => (x.getAttribute("aria-label") || "").includes(t));
+    const r = b.getBoundingClientRect();
+    return { x: r.x + r.width / 2, y: r.y + r.height / 2 };
+  }, title);
+}
+
+// ------------------------------------------------------------------ the scenes
+// the room scene's moments (ms of its own time): the lantern and the PC switched on, the hand over the cartridge, the
+// click; the camera's move into the TV is measured while it is filmed (marks.json)
+const ROOM = { lantern: 400, pc: 1100, hover: 2500, click: 3200, end: 10700 };
+
+const SCENES = {
+  // The room as a visitor finds it, but with the lantern and the PC switched off for the opening; they come on, and the
+  // Career quest cartridge goes into the console. (The ceiling light's cord is left alone: its flicker on reads as a
+  // glitch in a GIF, and every flicker is a whole new frame.)
+  async room(pw) {
+    const region = { x: 0, y: 3, w: 1600 };
+    const room = await openRoom(pw, { dpr: framing(region).dpr });
+    const { page } = room;
+    await page.waitForTimeout(1200);
+    await clickOn(page, ".hot-lantern");
+    await page.mouse.move(...AWAY);
+    await clickOn(page, ".pc-power");
+    await page.mouse.move(...AWAY);
+    await page.waitForTimeout(1800);
+    const film = new Film(room, "room", region);
+    await film.roll(12);
+    // each switch is clicked and the hand leaves at once, so no tooltip stays in the picture
+    await film.at(ROOM.lantern);
+    await clickOn(page, ".hot-lantern");
+    await page.mouse.move(...AWAY);
+    await film.at(ROOM.pc);
+    await clickOn(page, ".pc-power");
+    await page.mouse.move(...AWAY);
+    const c = await cartridge(page, "Career quest");
+    await film.at(ROOM.hover);
+    await page.mouse.move(c.x, c.y);
+    await film.at(ROOM.click);
+    // the camera's move into the TV: when the world's transform starts and ends moving, and the jolt as the cartridge
+    // clicks in, on the page's clock
+    await page.evaluate(() => {
+      const world = document.getElementById("world");
+      const marks = (window.__marks = {});
+      world.addEventListener("transitionrun", (e) => e.target === world && e.propertyName === "transform" && (marks.dolly ??= performance.now()));
+      world.addEventListener("transitionend", (e) => e.target === world && e.propertyName === "transform" && (marks.tv ??= performance.now()));
+      const look = () => {
+        if (world.getAnimations().some((a) => a.constructor === Animation)) marks.seated ??= performance.now();
+        if (!marks.seated) requestAnimationFrame(look);
+      };
+      requestAnimationFrame(look);
+    });
+    await page.mouse.click(c.x, c.y);
+    await page.mouse.move(...AWAY);
+    await film.at(ROOM.end);
+    await film.cut();
+    const marks = await page.evaluate(() => window.__marks);
+    if (!marks.dolly || !marks.tv || !marks.seated) die(`room: the cartridge's way into the TV was not seen whole (${JSON.stringify(marks)})`);
+    fs.writeFileSync(path.join(film.dir, "marks.json"), JSON.stringify({ ...ROOM, seated: Math.round(marks.seated - film.v0), dolly: Math.round(marks.dolly - film.v0), tv: Math.round(marks.tv - film.v0) }, null, 1));
+    await room.done(film);
+  },
+
+  // GRIMBYTE calls from the room's monitor while the room is idle (the call is started at once, under automation).
+  // Before it, the room as a first-time visitor sees it is kept at 2× for the still (poster.png).
+  async call(pw) {
+    const region = { x: 800, y: 300, w: 800 };
+    const room = await openRoom(pw, { dpr: framing(region).dpr });
+    const { page } = room;
+    await page.mouse.move(...AWAY);
+    await page.waitForFunction(() => globalThis.__pcCalls?.why?.idle, null, { timeout: 30000, polling: 200 });
+    await page.waitForTimeout(1500);
+    const shot = await page.screenshot({ type: "png" });
+    const top = Math.round(3 * framing(region).dpr);
+    const fullW = VIEW.width * framing(region).dpr;
+    execFileSync("ffmpeg", ["-loglevel", "error", "-y", "-f", "image2pipe", "-c:v", "png", "-i", "-", "-vf", `crop=${fullW}:${Math.round((fullW * H) / W)}:0:${top},scale=${2 * W}:${2 * H}:flags=lanczos`, path.join(WORK, "poster.png")], { input: shot });
+    const film = new Film(room, "call", region);
+    await film.roll(8);
+    await film.at(300);
+    await page.evaluate((id) => globalThis.__pcCalls.play(id), CALL);
+    await film.at(5800);
+    await film.cut();
+    await room.done(film);
+  },
+
+  // AGENT.EXE on the PC: the visitor types one of its suggested questions and GRIMBYTE answers it with the language
+  // model on the graphics card. Typing is filmed slowed down; the answer in real time (its timings are on screen).
+  async agent(pw, text) {
+    const region = { x: 366, y: 183, w: 560 };
+    const room = await openRoom(pw, { dpr: framing(region).dpr, hash: "#/pc/agent" });
+    const { page } = room;
+    const prompt = (re, timeout = 120000) =>
+      page.waitForFunction(
+        (src) => {
+          const f = document.querySelector(".dos-cmd");
+          return f && !f.hidden && !f.classList.contains("is-idle") && new RegExp(src).test(document.querySelector(".dos-ps")?.textContent || "");
+        },
+        re.source,
+        { timeout, polling: 250 },
+      );
+    const enter = async (t) => {
+      await page.evaluate(() => document.querySelector(".dos-in").focus());
+      if (t) await page.keyboard.type(t);
+      await page.keyboard.press("Enter");
+    };
+    await prompt(/\(Y\/N\)/);
+    await enter("y");
+    log("agent: downloading and starting the model (about 1.1 GB, once per run)");
+    // no name: after three empty answers GRIMBYTE calls the visitor PLAYER 1
+    for (let i = 0; i < 6; i++) {
+      await prompt(/HIGH-SCORE|NAME\?|GRIMBYTE>/, 30 * 60 * 1000);
+      if (/GRIMBYTE>/.test(await page.locator(".dos-ps").textContent())) break;
+      await enter("");
+      await page.waitForTimeout(600);
+    }
+    await prompt(/GRIMBYTE>/, 30 * 60 * 1000);
+    await enter("CLS");
+    await prompt(/GRIMBYTE>/);
+    await page.waitForTimeout(1500);
+    const before = await page.evaluate(() => (globalThis.__agent?.log || []).filter((e) => e.type === "answer").length);
+    // the moments the trace and the answer are painted, on the page's own clock (the time code's): while the model
+    // runs, the graphics card paints late, so the page's clock, not this process's, says when they are seen
+    await page.evaluate(() => {
+      const log = document.querySelector(".focus.is-open .dos-log");
+      const marks = (window.__marks = {});
+      const look = () => {
+        const s = log.innerText;
+        const now = performance.now();
+        if (/· picking a tool/.test(s)) marks.asked ??= now;
+        if (/· tool: /.test(s)) marks.traced ??= now;
+        if (/· answered in /.test(s)) marks.answered ??= now;
+      };
+      new MutationObserver(() => requestAnimationFrame(look)).observe(log, { childList: true, subtree: true, characterData: true });
+    });
+    const film = new Film(room, "agent", region);
+    await film.roll(5);
+    let t = 700;
+    await page.evaluate(() => document.querySelector(".dos-in").focus());
+    for (const ch of QUESTION) {
+      await film.at(t);
+      await page.keyboard.type(ch);
+      t += ch === " " ? 95 : 60;
+    }
+    await film.at(t + 500);
+    await page.keyboard.press("Enter");
+    await film.speed(1);
+    // while the model runs on the graphics card, a shot every 300 ms, so the camera doesn't slow the answer down
+    film.every = 300;
+    await page.waitForFunction((n) => (globalThis.__agent?.log || []).filter((e) => e.type === "answer").length > n, before, { timeout: 300000, polling: 100 });
+    await prompt(/GRIMBYTE>/);
+    await sleep(2500);
+    await film.cut();
+    const marks = await page.evaluate(() => window.__marks);
+    if (!marks.asked || !marks.traced || !marks.answered) die(`agent: the run was not seen whole (${JSON.stringify(marks)})`);
+    const [asked, traced, answered] = [marks.asked, marks.traced, marks.answered].map((v) => Math.round(v - film.v0));
+    const a = await page.evaluate(() => globalThis.__agent.log.filter((e) => e.type === "answer").at(-1));
+    fs.writeFileSync(path.join(film.dir, "answer.json"), JSON.stringify({ q: a.q, text: a.text, files: a.files, quip: a.quipText || null, asked, traced, answered }, null, 1));
+    verifyAnswer(a, text);
+    await room.done(film, { lightning: false });
+  },
+};
+
+// GRIMBYTE's answer goes on screen only if every number in it is in the résumé
+function verifyAnswer(a, text) {
+  const facts = text["facts.html"].replace(/<[^>]+>/g, " ").replace(/&amp;/g, "&").replace(/\s+/g, " ");
+  const nums = (a.text.match(/\d[\d,.]*(?:\+|x|s)?/g) || []).map((n) => n.replace(/[.,]+$/, ""));
+  const off = nums.filter((n) => !facts.includes(n));
+  if (a.q !== QUESTION || a.refused || off.length) die(`GRIMBYTE's answer can't go on screen (${off.join(", ") || "refused"}):\n  ${a.text}`);
+  log(`agent: "${a.text}"`);
+}
+
+// ------------------------------------------------------------------ the cut
+// The advert in output seconds. A shot is a layer of a scene's frames played through `pieces` ([from ms, to ms,
+// speed], back to back, the last frame held to `to`), with its fades and its look. Text is set in the site's own
+// fonts over them: the hook, three captions and the call to action.
+
+// the site's easings (site.css --ease-out and --ease-cam), as cubic Béziers
+function bezier(x1, y1, x2, y2) {
+  const f = (t, a, b) => 3 * a * t * (1 - t) ** 2 + 3 * b * t * t * (1 - t) + t ** 3;
+  return (x) => {
+    if (x <= 0) return 0;
+    if (x >= 1) return 1;
+    let lo = 0;
+    let hi = 1;
+    for (let i = 0; i < 40; i++) {
+      const mid = (lo + hi) / 2;
+      if (f(mid, x1, x2) < x) lo = mid;
+      else hi = mid;
+    }
+    return f((lo + hi) / 2, y1, y2);
+  };
+}
+const EASE = { out: bezier(0.16, 1, 0.3, 1), cam: bezier(0.65, 0.02, 0.25, 1), in: bezier(0.55, 0, 1, 0.45) };
+const span = (T, a, b) => Math.max(0, Math.min(1, (T - a) / (b - a)));
+
+function shot(scene, at, pieces, more = {}) {
+  let T = at;
+  const map = [];
+  for (const [a, b, speed = 1] of pieces) {
+    const d = (b - a) / 1000 / speed;
+    map.push({ T0: T, T1: T + d, a, b });
+    T += d;
+  }
+  return { scene, from: at, to: more.to ?? T, map, ...more };
+}
+// the moment of the scene a shot shows at T
+function sceneTime(s, T) {
+  for (const p of s.map) if (T < p.T1) return p.a + ((Math.max(T, p.T0) - p.T0) / (p.T1 - p.T0)) * (p.b - p.a);
+  return s.map.at(-1).b;
+}
+
+function edit(agent, marks) {
+  // the agent's run: the question typed, the trace, the answer (their moments come from its film)
+  const A = { asked: agent.asked, traced: agent.traced, answered: agent.answered };
+  const t = {};
+  const shots = [];
+  // The cards (the hook and the call to action) stand on the dark room out of focus, a little larger so the blur
+  // never pulls the night in at the edges. Both use the same picture, so the loop from one to the other only changes
+  // the words. Between the scenes are hard cuts, and text comes and goes in a few frames: a GIF stores what changes,
+  // and a slow fade is a long run of small changes, which costs size and leaves traces in the encoder's output.
+  const soft = { blur: 14, bright: 0.45, sat: 0.9, scale: 1.08 };
+  // the TV's boot screens (from the end of the camera's move into it) at twice the speed
+  const boot = marks.tv;
+  // 1 · the hook
+  t.room = 2.4;
+  shots.push(shot("room", 0, [[0, 0]], { to: t.room, look: () => soft }));
+  // 2 · cut to the dark room: the lantern and the PC come on, and the Career quest cartridge goes into the console. A
+  // cut on the click-in to the TV booting it, without the camera's move (every frame of it is a whole new picture);
+  // the boot screens at twice the speed
+  const room = shot("room", t.room, [
+    [0, marks.seated - 25],
+    [boot - 150, boot + 2100, 2],
+    [boot + 2100, boot + 4100],
+  ]);
+  shots.push(room);
+  // 3 · cut to the PC: GRIMBYTE calls, "I know things about Jeffrey…"
+  t.call = room.to;
+  const call = shot("call", t.call, [[1400, 4300]]);
+  shots.push(call);
+  // 4 · cut into the PC's glass: the question typed, the trace, the answer, held to be read; a short dissolve over
+  // each jump in the agent's time (over text on a still glass, so it stays cheap)
+  t.agent = call.to;
+  const agentShot = shot("agent", t.agent, [
+    [250, A.asked + 600],
+    [A.traced - 120, A.traced + 650],
+    [A.answered - 100, A.answered + 450],
+  ]);
+  agentShot.to += 3.1;
+  agentShot.look = () => ({ glass: 1 });
+  agentShot.dissolves = agentShot.map.slice(1).map((p) => p.T0);
+  shots.push(agentShot);
+  // 5 · cut to the call to action; then the words change back to the hook
+  t.end = agentShot.to;
+  const endShot = shot("room", t.end, [[0, 0]], { to: t.end + 3.8, look: () => soft });
+  shots.push(endShot);
+  t.loop = endShot.to - 0.45;
+  const total = endShot.to;
+
+  // text: [id, in, out], with in = null for text already there at the start (the hook, for the loop); text that
+  // leaves with its scene goes at the cut. While the cartridge flies to the console, no caption covers it.
+  const R = t.room;
+  const C = room.map[1].T0; // the cut to the TV, in output time
+  const typed = t.agent + (A.asked - 250) / 1000; // the question sent
+  const hover = R + ROOM.hover / 1000;
+  const text = [
+    ["hook", null, R],
+    ["hook", t.loop, null],
+    ["scrim", R + 0.3, C],
+    ["cap-room", R + 0.35, hover - 0.25],
+    ["cap-cart1", hover, C],
+    ["scrim", C + 0.3, t.call],
+    ["cap-cart2", C + 0.35, t.call],
+    ["scrim", t.agent + 0.2, typed + 0.75],
+    ["cap-agent", t.agent + 0.25, typed + 0.75],
+    ["cap-agent-sub", t.agent + 0.45, typed + 0.75],
+    ["end-kick", t.end + 0.2, t.loop - 0.2],
+    ["end-main", t.end + 0.3, t.loop - 0.2],
+    ["end-pill", t.end + 0.5, t.loop - 0.2],
+    ["chip", R + 0.35, t.agent],
+  ];
+  // the cuts: between the shots, and inside the room's (the click-in to the TV)
+  const cuts = [...shots.map((x) => x.to), C];
+  return { shots, text, total, t, cuts };
+}
+
+// where every layer and every line of text is at T
+function frameAt(E, T) {
+  const layers = [];
+  for (const s of E.shots) {
+    if (T < s.from || T >= s.to) continue;
+    const look = { blur: 0, bright: 1, sat: 1, scale: 1, ox: 0.5, oy: 0.5, glass: 0, ...(s.look ? s.look(T) : {}) };
+    const ms = sceneTime(s, T);
+    let prev = null;
+    for (const d of s.dissolves || []) if (T >= d && T < d + 0.15) prev = { k: (T - d) / 0.15, ms: sceneTime(s, d - 0.001) };
+    layers.push({ scene: s.scene, ms, o: 1, ...look, prev });
+  }
+  // text rises in over 0.3 s and goes in 0.15 s; at a cut (out at its shot's end) it goes at once
+  const cuts = new Set(E.cuts);
+  const els = {};
+  for (const [id, tin, tout] of E.text) {
+    if (tin != null && T < tin) continue;
+    if (tout != null && T >= tout && cuts.has(tout)) continue;
+    const k = tin == null ? 1 : EASE.out(span(T, tin, tin + 0.3));
+    const away = tout == null ? 0 : span(T, tout, tout + 0.15);
+    const st = { o: Math.min(k, 1 - away), y: (1 - k) * 14 };
+    if (st.o <= 0) continue;
+    if (!els[id] || st.o > els[id].o) els[id] = st;
+  }
+  // the pill's glow breathes once, the way the room's Share pill nudges
+  const pill = E.t.end + 1.35;
+  els.glow = { o: Math.sin(Math.PI * span(T, pill, pill + 0.9)) * (els["end-pill"]?.o ?? 0), y: 0 };
+  return { layers, els };
+}
+
+const FONTS = ["m-plus-rounded-1c-500-latin.woff2", "m-plus-rounded-1c-800-latin.woff2"];
+
+const ARROW = `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4.5 12h14M13 6.5l5.5 5.5-5.5 5.5"/></svg>`;
+const STAGE_CSS = `
+  @font-face { font-family: "M PLUS Rounded 1c"; src: url("/fonts/${FONTS[0]}") format("woff2"); font-weight: 500; }
+  @font-face { font-family: "M PLUS Rounded 1c"; src: url("/fonts/${FONTS[1]}") format("woff2"); font-weight: 800; }
+  :root { --night: #0b1026; --paper: #fff4e0; --paper-dim: #e9dcc4; --lantern: #ffb45a; --neon: #fc4f6f; --neon-rim: #ff9aab; }
+  html, body { margin: 0; background: var(--night); }
+  .stage { position: relative; width: ${W}px; height: ${H}px; overflow: hidden; color: var(--paper);
+    font-family: "M PLUS Rounded 1c", sans-serif; -webkit-font-smoothing: antialiased; text-rendering: geometricPrecision; }
+  .layer, .layer img, .layer .prev { position: absolute; inset: 0; width: ${W}px; height: ${H}px; display: block; }
+  .layer .glass { position: absolute; left: 0; right: 0; bottom: 0; height: 44px;
+    background: linear-gradient(to bottom, rgb(19 32 42 / 0), rgb(19 32 42 / 0.97) 85%); }
+  .t { position: absolute; margin: 0; opacity: 0; will-change: transform, opacity; }
+  .shadow { text-shadow: 0 3px 0 rgb(26 14 48 / 0.55), 0 8px 24px rgb(0 0 0 / 0.6); }
+  #scrim { left: 0; right: 0; bottom: 0; height: 200px;
+    background: linear-gradient(to top, rgb(6 9 26 / 0.88), rgb(6 9 26 / 0.66) 40%, rgb(6 9 26 / 0)); }
+  .cap { left: 34px; right: 34px; font-weight: 800; font-size: 44px; line-height: 1.1; letter-spacing: 0.002em; }
+  .cap-sub { left: 36px; right: 34px; font-weight: 500; font-size: 30px; line-height: 1.2; color: var(--paper-dim); }
+  #cap-room, #cap-cart2, #cap-agent-sub { bottom: 28px; }
+  #cap-cart1 { bottom: 80px; }
+  #cap-agent { bottom: 72px; }
+  #hook { left: 0; right: 0; top: 96px; text-align: center; }
+  #hook .big { margin: 0; font-weight: 800; font-size: 72px; line-height: 1.04; letter-spacing: -0.004em; }
+  #hook .big em { font-style: normal; color: var(--lantern); }
+  #hook .sub { margin: 26px 0 0; font-weight: 500; font-size: 30px; color: var(--paper-dim); }
+  #hook .sub b { font-weight: 800; color: var(--paper); }
+  #end-kick { left: 0; right: 0; top: 92px; text-align: center; font-weight: 800; font-size: 28px; letter-spacing: 0.16em; text-transform: uppercase; color: var(--paper-dim); }
+  #end-main { left: 0; right: 0; top: 136px; text-align: center; font-weight: 800; font-size: 66px; line-height: 1.05; }
+  #end-pill { left: 0; right: 0; top: 262px; display: flex; justify-content: center; }
+  .pill { position: relative; display: inline-flex; align-items: center; gap: 14px; padding: 15px 30px 17px 34px; border-radius: 999px;
+    border: 2px solid var(--neon-rim); background: var(--neon); color: var(--night); font-weight: 800; font-size: 40px; line-height: 1; }
+  .pill svg { width: 40px; height: 40px; fill: none; stroke: currentColor; stroke-width: 2.8; stroke-linecap: round; stroke-linejoin: round; }
+  #glow { left: 0; right: 0; top: 262px; display: flex; justify-content: center; }
+  #glow i { display: block; border-radius: 999px; box-shadow: 0 0 16px 4px rgb(252 79 111 / 0.8), 0 0 44px 14px rgb(252 79 111 / 0.35); }
+  #chip { top: 16px; right: 18px; padding: 9px 16px 10px; border-radius: 999px; border: 1.5px solid rgb(255 244 224 / 0.82);
+    background: rgb(11 16 38 / 0.5); font-weight: 800; font-size: 20px; letter-spacing: 0.05em; color: var(--paper); }
+`;
+
+function stageHtml() {
+  const { hook, cart, room, agent, end } = COPY;
+  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><style>${STAGE_CSS}</style></head><body>
+<div class="stage" id="stage">
+  <div class="layer" id="L0"><img alt=""><img class="prev" alt=""><div class="glass"></div></div>
+  <div class="layer" id="L1"><img alt=""><img class="prev" alt=""><div class="glass"></div></div>
+  <div class="layer" id="L2"><img alt=""><img class="prev" alt=""><div class="glass"></div></div>
+  <div class="t" id="scrim"></div>
+  <p class="t cap shadow" id="cap-room">${room.lines.join("<br>")}</p>
+  <p class="t cap shadow" id="cap-cart1">${cart.main}</p>
+  <p class="t cap shadow" id="cap-cart2">${cart.main2}</p>
+  <p class="t cap shadow" id="cap-agent">${agent.main}</p>
+  <p class="t cap-sub shadow" id="cap-agent-sub">${agent.sub}</p>
+  <div class="t shadow" id="hook"><p class="big">${hook.lines[0]}<br>${hook.lines[1].replace(/me\?$/, "<em>me?</em>")}</p><p class="sub">${hook.sub.replace(/Play it\.$/, "<b>Play it.</b>").replace("'", "’")}</p></div>
+  <p class="t shadow" id="end-kick">${end.kick}</p>
+  <p class="t shadow" id="end-main">${end.main}</p>
+  <div class="t" id="glow"><i></i></div>
+  <div class="t" id="end-pill"><span class="pill">${end.url}${ARROW}</span></div>
+  <p class="t" id="chip">${end.url}</p>
+</div></body></html>`;
+}
+
+// the room's frames, the stage and the fonts, all from one made-up origin
+async function stagePage(pw, fonts, { dpr = 1 } = {}) {
+  const browser = await pw.chromium.launch({ channel: "chromium", headless: true, args: GPU });
+  const page = await browser.newPage({ viewport: { width: W, height: H }, deviceScaleFactor: dpr });
+  await page.route("https://stage.invalid/**", (route) => {
+    const p = decodeURIComponent(new URL(route.request().url()).pathname);
+    if (p === "/") return route.fulfill({ contentType: "text/html; charset=utf-8", body: stageHtml() });
+    if (p.startsWith("/fonts/")) return route.fulfill({ contentType: "font/woff2", body: fonts[path.basename(p)] });
+    if (p.startsWith("/f/")) return route.fulfill({ contentType: "image/png", body: fs.readFileSync(path.join(WORK, p.slice(3))) });
+    return route.fulfill({ status: 404, body: "" });
+  });
+  await page.goto("https://stage.invalid/");
+  await page.evaluate(async () => {
+    await document.fonts.ready;
+    // the glow sits exactly under the pill
+    const r = document.querySelector("#end-pill .pill").getBoundingClientRect();
+    Object.assign(document.querySelector("#glow i").style, { width: `${r.width}px`, height: `${r.height}px` });
+  });
+  const loaded = await page.evaluate(() => [...document.fonts].filter((f) => f.status === "loaded").length);
+  if (loaded < 2) die("the site's fonts did not load into the stage");
+  return { browser, page };
+}
+
+async function fetchFonts() {
+  const fonts = {};
+  for (const f of FONTS) {
+    const r = await fetch(`${SITE}assets/fonts/${f}`);
+    if (!r.ok) die(`${f}: HTTP ${r.status}`);
+    fonts[f] = Buffer.from(await r.arrayBuffer());
+  }
+  return fonts;
+}
+
+function frameIndex(times, ms) {
+  let lo = 0;
+  let hi = times.length - 1;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (times[mid] < ms) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo > 0 && Math.abs(times[lo - 1] - ms) <= Math.abs(times[lo] - ms) ? lo - 1 : lo;
+}
+
+async function compose(pw) {
+  const times = {};
+  for (const s of ["room", "call", "agent"]) {
+    const f = path.join(WORK, s, "times.json");
+    if (!fs.existsSync(f)) die(`no frames of ${s} yet: film first`);
+    times[s] = JSON.parse(fs.readFileSync(f, "utf8"));
+  }
+  const agent = JSON.parse(fs.readFileSync(path.join(WORK, "agent", "answer.json"), "utf8"));
+  const marks = JSON.parse(fs.readFileSync(path.join(WORK, "room", "marks.json"), "utf8"));
+  const E = edit(agent, marks);
+  const fonts = await fetchFonts();
+  const { browser, page } = await stagePage(pw, fonts);
+  const cdp = await page.context().newCDPSession(page);
+  const out = path.join(WORK, "out");
+  fs.rmSync(out, { recursive: true, force: true });
+  fs.mkdirSync(out, { recursive: true });
+  const n = Math.round(E.total * FPS);
+  const src = (scene, ms) => `/f/${scene}/${String(frameIndex(times[scene], ms)).padStart(5, "0")}.png`;
+  for (let i = 0; i < n; i++) {
+    const T = i / FPS;
+    const f = frameAt(E, T);
+    const state = {
+      layers: f.layers.map((l) => ({ ...l, src: src(l.scene, l.ms), prevSrc: l.prev ? src(l.scene, l.prev.ms) : null, prevO: l.prev ? 1 - EASE.cam(l.prev.k) : 0 })),
+      els: f.els,
+    };
+    await page.evaluate(async ({ layers, els }) => {
+      const L = [...document.querySelectorAll(".layer")];
+      const waits = [];
+      L.forEach((el, i) => {
+        const l = layers[i];
+        el.style.display = l ? "block" : "none";
+        if (!l) return;
+        const [img, prev] = el.querySelectorAll("img");
+        if (img.getAttribute("src") !== l.src) {
+          img.src = l.src;
+          waits.push(img.decode());
+        }
+        prev.style.display = l.prevSrc ? "block" : "none";
+        if (l.prevSrc) {
+          if (prev.getAttribute("src") !== l.prevSrc) {
+            prev.src = l.prevSrc;
+            waits.push(prev.decode());
+          }
+          prev.style.opacity = l.prevO;
+        }
+        el.querySelector(".glass").style.opacity = l.glass;
+        el.style.opacity = l.o;
+        el.style.transformOrigin = `${l.ox * 100}% ${l.oy * 100}%`;
+        el.style.transform = l.scale !== 1 ? `scale(${l.scale})` : "none";
+        el.style.filter = l.blur > 0.01 || l.bright !== 1 || l.sat !== 1 ? `blur(${l.blur}px) brightness(${l.bright}) saturate(${l.sat})` : "none";
+      });
+      for (const el of document.querySelectorAll(".t")) {
+        const s = els[el.id];
+        el.style.opacity = s ? s.o : 0;
+        el.style.transform = s && s.y ? `translateY(${s.y}px)` : "none";
+      }
+      await Promise.all(waits);
+    }, state);
+    const { data } = await cdp.send("Page.captureScreenshot", { format: "png" });
+    fs.writeFileSync(path.join(out, `${String(i).padStart(5, "0")}.png`), Buffer.from(data, "base64"));
+  }
+  await poster(page, cdp);
+  await browser.close();
+  log(`compose: ${n} frames at ${FPS} fps (${E.total.toFixed(2)} s)`);
+}
+
+// the still for visitors who prefer reduced motion: the room as a first-time visitor sees it, with the hook and the
+// call to action, at 2×
+async function poster(page, cdp) {
+  await page.evaluate(() => {
+    for (const el of document.querySelectorAll(".layer, .t")) el.style.cssText = "";
+    for (const el of document.querySelectorAll(".layer")) el.style.display = "none";
+    const L = document.querySelector("#L0");
+    L.style.display = "block";
+    L.style.opacity = 1;
+    L.querySelector("img").src = "/f/poster.png";
+    L.querySelector(".prev").style.display = "none";
+    L.querySelector(".glass").style.opacity = 0;
+    const show = (id, css = "") => {
+      document.getElementById(id).style.cssText = `opacity:1;${css}`;
+    };
+    show("scrim", "height:230px");
+    document.getElementById("cap-room").innerHTML = "Want to really<br>get to know me?";
+    show("cap-room", "bottom:92px;font-size:40px");
+    show("end-pill", "top:auto;bottom:24px;left:34px;right:auto;justify-content:flex-start;transform:scale(0.72);transform-origin:0 100%");
+  });
+  await page.evaluate(() => document.querySelector("#L0 img").decode());
+  const { data } = await cdp.send("Page.captureScreenshot", { format: "png", clip: { x: 0, y: 0, width: W, height: H, scale: 2 } });
+  fs.writeFileSync(path.join(WORK, "still.png"), Buffer.from(data, "base64"));
+}
+
+// ------------------------------------------------------------------ the encode
+function encode() {
+  const out = path.join(WORK, "out");
+  const frames = fs.readdirSync(out).filter((f) => f.endsWith(".png")).sort().map((f) => path.join(out, f));
+  if (!frames.length) die("nothing to encode: compose first");
+  const raw = path.join(WORK, "room.raw.gif");
+  execFileSync("gifski", ["--quiet", "--fps", String(FPS), "--quality", String(QUALITY.q), "--motion-quality", String(QUALITY.motion), "--lossy-quality", String(QUALITY.lossy), "--repeat", "0", "--output", raw, ...frames], { stdio: "inherit" });
+  // no gifsicle pass: it re-encodes gifski's lossy compression losslessly and makes the file bigger
+  fs.copyFileSync(raw, GIF);
+  execFileSync("exiftool", ["-q", "-overwrite_original", "-all=", GIF]);
+  // the still: a JPEG without metadata
+  execFileSync("ffmpeg", ["-loglevel", "error", "-y", "-i", path.join(WORK, "still.png"), "-q:v", "4", "-map_metadata", "-1", STILL]);
+  execFileSync("exiftool", ["-q", "-overwrite_original", "-all=", STILL]);
+  const kb = (f) => `${Math.round(fs.statSync(f).size / 1024)} KB`;
+  log(`encode: ${path.relative(ROOT, GIF)} ${kb(GIF)} (${frames.length} frames at ${FPS} fps, ${(frames.length / FPS).toFixed(2)} s), ${path.relative(ROOT, STILL)} ${kb(STILL)}`);
+}
+// gifski: full motion quality, as anything lower keeps stale pixels where the picture changes slowly (a fade leaves
+// traces on the dark cards)
+const QUALITY = { q: 80, motion: 100, lossy: 60 };
+
+// ------------------------------------------------------------------ main
+const pw = STEPS.has("film") || STEPS.has("compose") ? playwright() : null;
+needTools("ffmpeg", "gifski", "exiftool");
+fs.mkdirSync(WORK, { recursive: true });
+const text = await check();
+if (STEPS.has("film")) {
+  for (const [name, scene] of Object.entries(SCENES)) {
+    if (ONLY && !ONLY.includes(name)) continue;
+    for (let take = 1; ; take++) {
+      log(`filming ${name}${take > 1 ? ` (take ${take})` : ""}…`);
+      try {
+        await scene(pw, text);
+        break;
+      } catch (e) {
+        if (!(e instanceof Struck) || take >= 4) throw e;
+        log(`${name}: lightning struck during the take, filming it again`);
+      }
+    }
+  }
+}
+if (STEPS.has("compose")) await compose(pw);
+if (STEPS.has("encode")) encode();
