@@ -1,10 +1,10 @@
 <div align="center">
 
-<a href="https://jeffrey-groneberg.de/"><picture><source media="(prefers-reduced-motion: reduce)" srcset="assets/room-still.jpg"><img src="assets/room.gif" width="840" alt="Animated tour of my website, jeffrey-groneberg.de, a hand-painted 1990s room at night. It asks: Want to really get to know me? Don’t just read my résumé. Play it. The lantern and the PC switch on (I build AI agents and multi-agent systems on Azure), a cartridge goes into the console and the CRT TV boots my career quest (Pick a cartridge. Play my career), GRIMBYTE calls from the PC, and my AI agent answers “What are his highlights?” on the PC (Ask my AI agent about me. A small language model, right in your browser). It ends: Step into my room, jeffrey-groneberg.de."></picture></a>
+<a href="https://jeffrey-groneberg.de/"><picture><source media="(prefers-reduced-motion: reduce)" srcset="assets/room-still.jpg"><img src="assets/room.gif" width="840" alt="Animated tour of my website, jeffrey-groneberg.de, a 1990s Tokyo room at night. Want to really get to know me? Don’t just read my résumé. Play it. The lantern and the PC switch on: I build AI agents and multi-agent systems on Azure. A cartridge goes into the console and the TV boots my career quest: Pick a cartridge. Play my career. GRIMBYTE calls from the PC, and my AI agent answers “What are his highlights?”: Ask my AI agent about me. A small language model, right in your browser. Step into my room: jeffrey-groneberg.de."></picture></a>
 
 # Jeffrey Groneberg
 
-### [Step into my room → jeffrey-groneberg.de](https://jeffrey-groneberg.de/)
+### [Step into my room → jeffrey&#8209;groneberg.de](https://jeffrey-groneberg.de/)
 
 Prefer plain text? [Read the résumé](https://jeffrey-groneberg.de/facts.html).
 

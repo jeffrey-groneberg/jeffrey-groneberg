@@ -15,8 +15,9 @@
 // Each scene opens the room in a fresh browser profile, silent: the room starts with both sound switches off under
 // automation, and warp.js stubs speech. The HUD's buttons are hidden; the name block stays. warp.js slows the page's
 // clock down while a scene is filmed, so every frame is taken at its exact moment however long the machine needs to
-// draw it. Before anything is filmed, every caption is checked against the live site's own words, and GRIMBYTE's
-// answer is checked against the résumé before it is used.
+// draw it; a scene struck by lightning is filmed again, and one with a script error or a failed file stops the run.
+// Before anything is filmed, every caption, the question and GRIMBYTE's call are checked against the live site's own
+// words, and GRIMBYTE's answer goes on screen only if every number in it is in the résumé.
 
 import fs from "node:fs";
 import os from "node:os";
@@ -73,7 +74,6 @@ const COPY = {
     ],
   },
   agent: {
-    kick: "AGENT.EXE",
     main: "Ask my AI agent about me.",
     sub: "A small language model, right in your browser.",
     from: [
@@ -675,6 +675,8 @@ function frameAt(E, T) {
 const FONTS = ["m-plus-rounded-1c-500-latin.woff2", "m-plus-rounded-1c-800-latin.woff2"];
 
 const ARROW = `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4.5 12h14M13 6.5l5.5 5.5-5.5 5.5"/></svg>`;
+// sizes for GitHub's phone layout, which shows the GIF about 325 px wide (0.39×): no line under 34 px (13 px there)
+// but the chip, which the end card repeats large
 const STAGE_CSS = `
   @font-face { font-family: "M PLUS Rounded 1c"; src: url("/fonts/${FONTS[0]}") format("woff2"); font-weight: 500; }
   @font-face { font-family: "M PLUS Rounded 1c"; src: url("/fonts/${FONTS[1]}") format("woff2"); font-weight: 800; }
@@ -690,16 +692,16 @@ const STAGE_CSS = `
   #scrim { left: 0; right: 0; bottom: 0; height: 200px;
     background: linear-gradient(to top, rgb(6 9 26 / 0.88), rgb(6 9 26 / 0.66) 40%, rgb(6 9 26 / 0)); }
   .cap { left: 34px; right: 34px; font-weight: 800; font-size: 44px; line-height: 1.1; letter-spacing: 0.002em; }
-  .cap-sub { left: 36px; right: 34px; font-weight: 500; font-size: 30px; line-height: 1.2; color: var(--paper-dim); }
+  .cap-sub { left: 36px; right: 34px; font-weight: 500; font-size: 34px; line-height: 1.2; color: var(--paper-dim); }
   #cap-room, #cap-cart2, #cap-agent-sub { bottom: 28px; }
   #cap-cart1 { bottom: 80px; }
-  #cap-agent { bottom: 72px; }
-  #hook { left: 0; right: 0; top: 96px; text-align: center; }
+  #cap-agent { bottom: 76px; }
+  #hook { left: 0; right: 0; top: 90px; text-align: center; }
   #hook .big { margin: 0; font-weight: 800; font-size: 72px; line-height: 1.04; letter-spacing: -0.004em; }
   #hook .big em { font-style: normal; color: var(--lantern); }
-  #hook .sub { margin: 26px 0 0; font-weight: 500; font-size: 30px; color: var(--paper-dim); }
+  #hook .sub { margin: 26px 0 0; font-weight: 500; font-size: 34px; color: var(--paper-dim); }
   #hook .sub b { font-weight: 800; color: var(--paper); }
-  #end-kick { left: 0; right: 0; top: 92px; text-align: center; font-weight: 800; font-size: 28px; letter-spacing: 0.16em; text-transform: uppercase; color: var(--paper-dim); }
+  #end-kick { left: 0; right: 0; top: 90px; text-align: center; font-weight: 800; font-size: 30px; letter-spacing: 0.16em; text-transform: uppercase; color: var(--paper-dim); }
   #end-main { left: 0; right: 0; top: 136px; text-align: center; font-weight: 800; font-size: 66px; line-height: 1.05; }
   #end-pill { left: 0; right: 0; top: 262px; display: flex; justify-content: center; }
   .pill { position: relative; display: inline-flex; align-items: center; gap: 14px; padding: 15px 30px 17px 34px; border-radius: 999px;
@@ -734,9 +736,9 @@ function stageHtml() {
 }
 
 // the room's frames, the stage and the fonts, all from one made-up origin
-async function stagePage(pw, fonts, { dpr = 1 } = {}) {
+async function stagePage(pw, fonts) {
   const browser = await pw.chromium.launch({ channel: "chromium", headless: true, args: GPU });
-  const page = await browser.newPage({ viewport: { width: W, height: H }, deviceScaleFactor: dpr });
+  const page = await browser.newPage({ viewport: { width: W, height: H }, deviceScaleFactor: 1 });
   await page.route("https://stage.invalid/**", (route) => {
     const p = decodeURIComponent(new URL(route.request().url()).pathname);
     if (p === "/") return route.fulfill({ contentType: "text/html; charset=utf-8", body: stageHtml() });
