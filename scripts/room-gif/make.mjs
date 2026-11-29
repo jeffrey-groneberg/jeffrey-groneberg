@@ -4,7 +4,9 @@
 // motion. With --video it makes the LinkedIn video instead: the same room in its own, shorter cut at 1920×1080 and
 // 60 fps, where GRIMBYTE, the robot in the PC, greets the viewer and explains the page in his own voice and words, with
 // captions that pop up as he speaks. It is written to $TMPDIR/room-gif/video/jeffrey-groneberg-room.mp4, with the
-// captions as an .srt beside it, and is not part of the repository.
+// captions as an .srt beside it, and is not part of the repository. --video=vertical makes the same video at 1080×1920
+// for Reels, Shorts and TikTok (…/room-gif/vertical/jeffrey-groneberg-room-vertical.mp4), every shot placed for a
+// portrait screen and its text kept clear of those apps' own buttons and captions.
 //
 // Needs Node 22+, Playwright with its Chromium (npm install -g playwright && npx playwright install chromium; a global
 // install is found through `npm root -g`, or set NODE_PATH to the node_modules that has it), and ffmpeg, gifski and
@@ -17,6 +19,7 @@
 //   node scripts/room-gif/make.mjs compose encode     again from the last run's frames (kept in $TMPDIR/room-gif)
 //   node scripts/room-gif/make.mjs film --only=call   film one scene again: room, call or agent
 //   node scripts/room-gif/make.mjs --video            the LinkedIn video (the same steps; its frames in …/room-gif/video)
+//   node scripts/room-gif/make.mjs --video=vertical   the 9:16 video (its frames in …/room-gif/vertical)
 //
 // Each scene opens the room in a fresh browser profile, silent: the room starts with both sound switches off under
 // automation, and warp.js stubs speech (for the video's call, with a stand-in that times GRIMBYTE's line by his real
@@ -39,23 +42,26 @@ import { fileURLToPath } from "node:url";
 import { answerProblems } from "./answer.mjs";
 
 const argv = process.argv.slice(2);
-const VIDEO = argv.includes("--video");
+// --video: the 16:9 video; --video=vertical: the 9:16 one, for Reels, Shorts and TikTok
+const VIDEO = argv.some((a) => a === "--video" || a.startsWith("--video="));
+const VERTICAL = argv.includes("--video=vertical");
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(HERE, "../..");
 const SITE = "https://jeffrey-groneberg.de/";
 const GIF = path.join(ROOT, "assets/room.gif");
 const STILL = path.join(ROOT, "assets/room-still.jpg");
-const W = 840;
-const H = 470;
-// the video is the same 840×470 stage drawn 2.3× as large: 1932×1081, cut to 1920×1080
-const S = VIDEO ? 2.3 : 1;
+// the stage the cut is drawn on (CSS px) and how much larger it is rendered: the GIF's 840×470; the video's the same
+// stage 2.3× as large (1932×1081, cut to 1920×1080); the vertical video's 540×960 at 2× (1080×1920)
+const W = VERTICAL ? 540 : 840;
+const H = VERTICAL ? 960 : 470;
+const S = VERTICAL ? 2 : VIDEO ? 2.3 : 1;
 const FPS = VIDEO ? 60 : 20;
 const VIEW = { width: 1600, height: 900 };
 // a scene keeps the frame nearest to every 25 ms of its own time (40 fps), so it can also be played at twice its speed;
-// the video's, every 1/60 s
+// the videos', every 1/60 s
 const GRID = VIDEO ? 1000 / 60 : 25;
-const WORK = path.join(process.env.ROOM_GIF_WORK || path.join(os.tmpdir(), "room-gif"), VIDEO ? "video" : "");
-const MOVIE = path.join(WORK, "jeffrey-groneberg-room.mp4");
+const WORK = path.join(process.env.ROOM_GIF_WORK || path.join(os.tmpdir(), "room-gif"), VERTICAL ? "vertical" : VIDEO ? "video" : "");
+const MOVIE = path.join(WORK, `jeffrey-groneberg-room${VERTICAL ? "-vertical" : ""}.mp4`);
 
 const named = argv.filter((a) => !a.startsWith("--"));
 const STEPS = new Set(named.length ? named : ["film", "compose", "encode"]);
@@ -180,11 +186,13 @@ const GPU = ["--enable-gpu", "--enable-unsafe-webgpu", "--ignore-gpu-blocklist",
 const HIDE = ".hud .pills, .hud-bottom, .toast, .skip { visibility: hidden !important; } :focus, :focus-visible { outline: none !important; }";
 
 // A region of the room in CSS px ({ x, y, w } and, for a frame taller than W×H, h), filmed at 2× the size it is cut
-// down to (1.5× for the video; unless the page already has its own scale, dpr) and cut down to the stage's width (W, or
-// W×S for the video); the time code sits in the 3 px above it
-function framing({ x, y, w, h = (w * H) / W }, dpr = ((VIDEO ? 1.5 : 2) * W * S) / w) {
-  const fw = Math.round(W * S);
-  const out = { w: fw, h: Math.round((fw * h) / w / 2) * 2 };
+// down to (1.5× for the video; unless the page already has its own scale, dpr), and cut down to k frame px per CSS px:
+// the stage's width (W×S) by default; for the vertical video's portrait windows, 1920 px for the room's full height (896
+// CSS px under the time code). The time code sits in the 3 px above it.
+const TALL = 1920 / 896;
+function framing({ x, y, w, h = (w * H) / W, k = (W * S) / w }, dpr) {
+  dpr ??= (VIDEO ? 1.5 : 2) * k;
+  const out = { w: Math.round((w * k) / 2) * 2, h: Math.round((h * k) / 2) * 2 };
   return { dpr, out, clip: { x, y: y - 3, width: w, height: h + 3 + 1 / dpr }, top: Math.round(3 * dpr) };
 }
 
@@ -428,6 +436,8 @@ class Film {
     this.dir = path.join(WORK, name);
     fs.rmSync(this.dir, { recursive: true, force: true });
     fs.mkdirSync(this.dir, { recursive: true });
+    // what the frames show (the region of the page, in CSS px) and at what size, for the vertical cut's windows
+    fs.writeFileSync(path.join(this.dir, "film.json"), JSON.stringify({ region: { h: (region.w * H) / W, ...region }, out: this.out }));
     this.misreads = 0;
     this.shots = 0;
   }
@@ -520,16 +530,22 @@ async function cartridge(page, title) {
 
 // ------------------------------------------------------------------ the scenes
 // the room scene's moments (ms of its own time): the lantern and the PC switched on, the hand over the cartridge, the
-// click; the camera's move into the TV is measured while it is filmed (marks.json). The video's come a little sooner.
-const ROOM = VIDEO ? { lantern: 250, pc: 700, hover: 1700, click: 2200, end: 9700 } : { lantern: 400, pc: 1100, hover: 2500, click: 3200, end: 10700 };
+// click; the camera's move into the TV is measured while it is filmed (marks.json). The videos' come a little sooner;
+// the vertical one's hand waits for the camera's pan from the lantern and the PC to the cartridges.
+const ROOM = VERTICAL
+  ? { lantern: 250, pc: 700, hover: 2000, click: 2500, end: 10000 }
+  : VIDEO
+    ? { lantern: 250, pc: 700, hover: 1700, click: 2200, end: 9700 }
+    : { lantern: 400, pc: 1100, hover: 2500, click: 3200, end: 10700 };
 
 const SCENES = {
   // The room as a visitor finds it, but with the lantern and the PC switched off for the opening; they come on, and the
   // Career quest cartridge goes into the console. (The ceiling light's cord is left alone: its flicker on reads as a
   // glitch in a GIF, and every flicker is a whole new frame.)
   async room(pw, { take }) {
-    const region = { x: 0, y: 3, w: 1600 };
-    const room = await openRoom(pw, { dpr: framing(region).dpr, take });
+    // the vertical video's room is filmed whole at the size of its portrait windows (1920 px tall), which pan across it
+    const region = VERTICAL ? { x: 0, y: 3, w: 1600, h: 896, k: TALL } : { x: 0, y: 3, w: 1600 };
+    const room = await openRoom(pw, { dpr: VERTICAL ? 2.4 : framing(region).dpr, take });
     const { page } = room;
     await page.waitForTimeout(1200);
     await clickOn(page, ".hot-lantern");
@@ -538,7 +554,7 @@ const SCENES = {
     await page.mouse.move(...AWAY);
     await page.waitForTimeout(1800);
     const film = new Film(room, "room", region);
-    await film.roll(VIDEO ? 16 : 12);
+    await film.roll(VERTICAL ? 24 : VIDEO ? 16 : 12);
     // each switch is clicked and the hand leaves at once, so no tooltip stays in the picture
     await film.at(ROOM.lantern);
     await clickOn(page, ".hot-lantern");
@@ -579,9 +595,10 @@ const SCENES = {
   // which lets a page speak), and warp.js's stand-in times the line by his real voice; when he said it is kept
   // (said.json) for the voice-over.
   async call(pw, { take }) {
-    const region = { x: 800, y: 300, w: 800 };
+    // the vertical video's call: the room's right side at its full height (the lantern, his bubble, the monitor)
+    const region = VERTICAL ? { x: 1000, y: 3, w: 600, h: 896, k: TALL } : { x: 800, y: 300, w: 800 };
     const voice = VIDEO ? grimVoice() : null;
-    const room = await openRoom(pw, { dpr: framing(region).dpr, take, voice });
+    const room = await openRoom(pw, { dpr: VERTICAL ? 2.4 : framing(region).dpr, take, voice });
     const { page } = room;
     await page.mouse.move(...AWAY);
     await page.waitForFunction(() => globalThis.__pcCalls?.why?.idle, null, { timeout: 30000, polling: 200 });
@@ -599,7 +616,7 @@ const SCENES = {
       execFileSync("ffmpeg", ["-loglevel", "error", "-y", "-f", "image2pipe", "-c:v", "png", "-i", "-", "-vf", `crop=${fullW}:${Math.round((fullW * H) / W)}:0:${top},scale=${2 * W}:${2 * H}:flags=lanczos`, path.join(WORK, "poster.png")], { input: shot });
     }
     const film = new Film(room, "call", region);
-    await film.roll(VIDEO ? 12 : 8);
+    await film.roll(VERTICAL ? 16 : VIDEO ? 12 : 8);
     await film.at(300);
     await page.evaluate((id) => globalThis.__pcCalls.play(id), VIDEO ? CALL_VIDEO : CALL);
     await film.at(VIDEO ? 7500 : 5800);
@@ -946,6 +963,54 @@ function editVideo(agent, marks, said, vo) {
   return { shots, text, total, t, cuts, voice, grim, subs };
 }
 
+// The vertical video (540×960, 1080×1920): the same cut with every shot placed for a portrait screen (films: each
+// scene's film.json, what its frames show). The room is a full-height window that pans from the lantern and the PC to
+// the cartridges, as the hand reaches for them; the TV and the PC's glass are cards over a blurred copy of themselves;
+// the call is the room's right side, with the lantern, his bubble and the monitor; the hook and the call to action
+// stand on the room out of focus.
+function verticalize(E, films) {
+  // a window of a film's frames (page px) placed on the stage (dest); or the whole frame, covering the stage
+  const win = (f, w, dest) => {
+    const k = f.out.w / f.region.w;
+    const s = dest.w / (w.w * k);
+    return { dx: dest.x, dy: dest.y, dw: dest.w, dh: dest.h, iw: f.out.w * s, ox: (w.x - f.region.x) * k * s, oy: (w.y - f.region.y) * k * s };
+  };
+  const cover = (f) => {
+    const s = Math.max(W / f.out.w, H / f.out.h);
+    return { dx: 0, dy: 0, dw: W, dh: H, iw: f.out.w * s, ox: (f.out.w * s - W) / 2, oy: (f.out.h * s - H) / 2 };
+  };
+  const full = { x: 0, y: 0, w: W, h: H };
+  const tall = (896 * W) / H; // a full-height portrait window of the room, in page px
+  const soft = { blur: 14, bright: 0.45, sat: 0.9, scale: 1.08 };
+  // the pan (page px, at the room's own time): from the lantern and the PC to the cartridges and the console
+  const pan = { from: 1600 - tall, to: 520, start: 1000, end: 1900 };
+  // the TV's screen and bezel once the camera is in it
+  const TV = { x: 345, y: 75, w: 910, h: 770 };
+  const tvCard = { x: 14, y: 220, w: 512, h: (512 * TV.h) / TV.w };
+  const shots = [];
+  for (const s of E.shots) {
+    const f = films[s.scene];
+    if (s.look?.(0)?.blur) {
+      s.place = () => cover(f);
+      shots.push(s);
+    } else if (s.scene === "room") {
+      const at = (ms) => pan.from + (pan.to - pan.from) * EASE.cam(span(ms, pan.start, pan.end));
+      s.place = (T, piece, ms) => (piece === 0 ? win(f, { x: at(ms), y: 3, w: tall, h: 896 }, full) : { ...win(f, TV, tvCard), round: 16 });
+      shots.push({ ...s, map: s.map.slice(1), from: s.map[1].T0, look: () => soft, place: () => cover(f) }, s);
+    } else if (s.scene === "call") {
+      s.place = () => win(f, { x: 1600 - tall, y: 3, w: tall, h: 896 }, full);
+      shots.push(s);
+    } else {
+      // the PC's glass whole, so his caption sits under it rather than over the answer
+      const card = { x: 14, y: 124, w: 512, h: (512 * f.out.h) / f.out.w };
+      shots.push({ ...s, look: () => soft, place: () => cover(f), dissolves: [] });
+      Object.assign(s, { look: () => ({ glass: 0 }), views: null, place: () => ({ ...win(f, f.region, card), round: 16 }) });
+      shots.push(s);
+    }
+  }
+  return { ...E, shots };
+}
+
 // where every layer and every line of text is at T
 function frameAt(E, T) {
   const layers = [];
@@ -960,7 +1025,7 @@ function frameAt(E, T) {
       const p = sceneAt(s, d - 0.001);
       prev = { k: (T - d) / 0.15, ms: p.ms, y: view(p.piece) };
     }
-    layers.push({ scene: s.scene, ms, y: view(piece), o: 1, ...look, prev });
+    layers.push({ scene: s.scene, ms, y: view(piece), o: 1, ...look, prev, place: s.place ? s.place(T, piece, ms) : null });
   }
   // text rises in over 0.3 s and goes in 0.15 s; at a cut (out at its shot's end) it goes at once
   const cuts = new Set(E.cuts);
@@ -1089,10 +1154,29 @@ const STAGE_CSS = `
   #grim .cur { display: inline-block; width: 0.5em; height: 0.92em; margin-left: 0.12em; vertical-align: -0.1em; background: #ffc062;
     box-shadow: 0 0 10px rgb(255 192 98 / 0.65); }
 `;
+// The vertical video's text, inside what Reels, Shorts and TikTok leave clear of their own buttons and captions: below
+// 115 and above 720 (230 and 1440 px of 1920), and off the right 115
+const STAGE_CSS_V = `
+  #scrim { top: 0; bottom: auto; height: 330px; background: linear-gradient(to bottom, rgb(6 9 26 / 0.86), rgb(6 9 26 / 0.62) 55%, rgb(6 9 26 / 0)); }
+  .cap { left: 26px; right: 112px; font-size: 34px; line-height: 1.12; }
+  #cap-room, #cap-cart2 { top: 130px; bottom: auto; }
+  #hook { top: 210px; }
+  #hook .big { font-size: 52px; }
+  #hook .sub { margin-top: 22px; font-size: 24px; }
+  #end-kick { top: 230px; font-size: 20px; }
+  #end-main { top: 264px; font-size: 46px; }
+  #end-pill, #glow { top: 352px; }
+  .pill { gap: 10px; padding: 12px 22px 14px 26px; font-size: 27px; }
+  .pill svg { width: 28px; height: 28px; }
+  #chip { top: auto; bottom: 254px; left: 26px; right: auto; padding: 7px 12px 8px; font-size: 15px; }
+  #grim { left: 24px; right: auto; margin: 0; bottom: 250px; max-width: 404px; padding: 8px 16px 11px; transform-origin: 0 100%; }
+  #grim .who { font-size: 13px; }
+  #grim .line { font-size: 26px; }
+`;
 
 function stageHtml() {
   const { hook, cart, room, agent, end } = COPY;
-  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><style>${STAGE_CSS}</style></head><body>
+  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><style>${STAGE_CSS}${VERTICAL ? STAGE_CSS_V : ""}</style></head><body>
 <div class="stage" id="stage">
   <div class="layer" id="L0"><img alt=""><img class="prev" alt=""><div class="glass"></div><div class="glass-top"></div></div>
   <div class="layer" id="L1"><img alt=""><img class="prev" alt=""><div class="glass"></div><div class="glass-top"></div></div>
@@ -1168,7 +1252,8 @@ async function compose(pw, text) {
   // the answer on film is checked again against the résumé as it is now
   verifyAnswer(agent, text);
   const marks = JSON.parse(fs.readFileSync(path.join(WORK, "room", "marks.json"), "utf8"));
-  const E = VIDEO ? editVideo(agent, marks, JSON.parse(fs.readFileSync(path.join(WORK, "call", "said.json"), "utf8")), await grimLines(pw)) : edit(agent, marks);
+  let E = VIDEO ? editVideo(agent, marks, JSON.parse(fs.readFileSync(path.join(WORK, "call", "said.json"), "utf8")), await grimLines(pw)) : edit(agent, marks);
+  if (VERTICAL) E = verticalize(E, Object.fromEntries(["room", "call", "agent"].map((s) => [s, JSON.parse(fs.readFileSync(path.join(WORK, s, "film.json"), "utf8"))])));
   const fonts = await fetchFonts();
   const { browser, page } = await stagePage(pw, fonts);
   const cdp = await page.context().newCDPSession(page);
@@ -1219,6 +1304,13 @@ async function compose(pw, text) {
         el.style.transformOrigin = `${l.ox * 100}% ${l.oy * 100}%`;
         el.style.transform = l.scale !== 1 ? `scale(${l.scale})` : "none";
         el.style.filter = l.blur > 0.01 || l.bright !== 1 || l.sat !== 1 ? `blur(${l.blur}px) brightness(${l.bright}) saturate(${l.sat})` : "none";
+        // the vertical video's layers are windows placed on the stage (a card has round corners and a shadow)
+        const p = l.place;
+        if (p) {
+          Object.assign(el.style, { left: `${p.dx}px`, top: `${p.dy}px`, width: `${p.dw}px`, height: `${p.dh}px` });
+          Object.assign(el.style, p.round ? { borderRadius: `${p.round}px`, boxShadow: "0 18px 48px rgb(0 0 0 / 0.55), 0 0 0 2px rgb(133 172 182 / 0.4)" } : { borderRadius: "", boxShadow: "" });
+          for (const im of [img, prev]) Object.assign(im.style, { width: `${p.iw}px`, left: `${-p.ox}px`, top: `${-p.oy}px` });
+        }
       });
       for (const el of document.querySelectorAll(".t")) {
         const s = els[el.id];
@@ -1365,7 +1457,9 @@ function encodeVideo() {
   const m = JSON.parse(probe.stderr.slice(at, probe.stderr.indexOf("}", at) + 1));
   const norm = `loudnorm=${LOUD}:measured_I=${m.input_i}:measured_TP=${m.input_tp}:measured_LRA=${m.input_lra}:measured_thresh=${m.input_thresh}:offset=${m.target_offset}:linear=true`;
   const fw = Math.round(W * S);
-  const video = `[0:v]crop=1920:1080:${(fw - 1920) / 2}:0,scale=out_color_matrix=bt709:out_range=tv:flags=lanczos+accurate_rnd+full_chroma_int,format=yuv420p,setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv[v]`;
+  // the 16:9 master is 1932×1081, cut to 1920×1080; the vertical one is 1080×1920 as it is
+  const crop = VERTICAL ? "" : `crop=1920:1080:${(fw - 1920) / 2}:0,`;
+  const video = `[0:v]${crop}scale=out_color_matrix=bt709:out_range=tv:flags=lanczos+accurate_rnd+full_chroma_int,format=yuv420p,setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv[v]`;
   const audio = `[1:a]${STEREO},${norm},aresample=48000[a]`;
   execFileSync(
     "ffmpeg",
