@@ -3,10 +3,11 @@
 // assets/room.gif, an 840×470 advert that loops, and assets/room-still.jpg, its poster for visitors who prefer reduced
 // motion.
 //
-// Needs Node 22+, Playwright with its Chromium (npm install -g playwright && npx playwright install chromium), and
-// ffmpeg, gifski and exiftool on PATH (brew install ffmpeg gifski exiftool). The GRIMBYTE scene runs AGENT.EXE's
-// language model on the graphics card (WebGPU), so it needs a computer with a GPU, and it downloads the model (about
-// 1.1 GB) into a fresh browser profile on every run.
+// Needs Node 22+, Playwright with its Chromium (npm install -g playwright && npx playwright install chromium; a global
+// install is found through `npm root -g`, or set NODE_PATH to the node_modules that has it), and ffmpeg, gifski and
+// exiftool on PATH (brew install ffmpeg gifski exiftool). The GRIMBYTE scene runs AGENT.EXE's language model on the
+// graphics card (WebGPU), so it needs a computer with a GPU, and it downloads the model (about 1.1 GB) into a fresh
+// browser profile on every run.
 //
 //   node scripts/room-gif/make.mjs                    film, compose and encode
 //   node scripts/room-gif/make.mjs compose encode     again from the last run's frames (kept in $TMPDIR/room-gif)
@@ -125,9 +126,9 @@ function playwright() {
   } catch {
     try {
       const root = execFileSync("npm", ["root", "-g"], { encoding: "utf8" }).trim();
-      return req(req.resolve("playwright", { paths: [root] }));
+      return req(path.join(root, "playwright"));
     } catch {
-      die("Playwright is missing: npm install -g playwright && npx playwright install chromium");
+      die("Playwright is missing: npm install -g playwright && npx playwright install chromium (or point NODE_PATH at the node_modules that has it)");
     }
   }
 }
