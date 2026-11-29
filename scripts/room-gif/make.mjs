@@ -147,39 +147,50 @@ const GPU = ["--enable-gpu", "--enable-unsafe-webgpu", "--ignore-gpu-blocklist",
 // the HUD's buttons, its hint line and the secrets' toasts; the name block stays
 const HIDE = ".hud .pills, .hud-bottom, .toast, .skip { visibility: hidden !important; } :focus, :focus-visible { outline: none !important; }";
 
-// a region of the room in CSS px, filmed 2× (W×H) and cut down to W×H; the time code sits in the 3 px above it
-function framing({ x, y, w }) {
-  const dpr = (2 * W) / w;
-  const h = (w * H) / W;
-  return { dpr, clip: { x, y: y - 3, width: w, height: h + 3 + 1 / dpr }, top: Math.round(3 * dpr) };
+// A region of the room in CSS px ({ x, y, w } and, for a frame taller than W×H, h), filmed at 2× the GIF's size
+// (unless the page already has its own scale, dpr) and cut down to W wide; the time code sits in the 3 px above it
+function framing({ x, y, w, h = (w * H) / W }, dpr = (2 * W) / w) {
+  const out = { w: W, h: Math.round((W * h) / w / 2) * 2 };
+  return { dpr, out, clip: { x, y: y - 3, width: w, height: h + 3 + 1 / dpr }, top: Math.round(3 * dpr) };
 }
 
-async function openRoom(pw, { dpr, hash = "" }) {
+async function openRoom(pw, { dpr, hash = "", view = VIEW, take = 1 }) {
   const profile = fs.mkdtempSync(path.join(os.tmpdir(), "room-gif-profile-"));
   const ctx = await pw.chromium.launchPersistentContext(profile, {
     channel: "chromium",
     headless: true,
     args: ["--mute-audio", "--autoplay-policy=user-gesture-required", ...GPU],
-    viewport: VIEW,
+    viewport: view,
     deviceScaleFactor: dpr,
     colorScheme: "dark",
     reducedMotion: "no-preference",
   });
-  await ctx.addInitScript({ path: path.join(HERE, "warp.js") });
+  // each take its own seed for Math.random, so a take struck by lightning isn't struck again at the same moment
+  const seed = (0x5eed2026 + take * 7919) | 0;
+  await ctx.addInitScript({ content: `window.__roomgifSeed = ${seed};\n${fs.readFileSync(path.join(HERE, "warp.js"), "utf8")}` });
   const page = ctx.pages()[0] || (await ctx.newPage());
   const problems = [];
+  let closing = false;
   page.on("pageerror", (e) => problems.push(`script error: ${e.message}`));
   page.on("response", (r) => r.status() >= 400 && problems.push(`${r.status()} ${r.url()}`));
+  // a connection that failed (not one the page cancelled itself)
+  page.on("requestfailed", (r) => {
+    const why = r.failure()?.errorText || "failed";
+    if (!closing && !/ERR_ABORTED/.test(why)) problems.push(`${why} ${r.url()}`);
+  });
   await page.goto(SITE + hash, { waitUntil: "load" });
   await page.waitForFunction(() => !document.body.classList.contains("is-loading"), null, { timeout: 120000 });
   await page.addStyleTag({ content: HIDE });
-  await page.evaluate(async () => {
+  const broken = await page.evaluate(async () => {
     await document.fonts.ready;
     await Promise.all([...document.images].map((i) => i.decode().catch(() => {})));
+    return [...document.images].filter((i) => i.getAttribute("src") && i.complete && !i.naturalWidth).map((i) => i.currentSrc || i.src);
   });
+  for (const src of broken) problems.push(`an image did not load: ${src}`);
   const cdp = await ctx.newCDPSession(page);
   await cdp.send("Animation.enable");
   const close = async () => {
+    closing = true;
     await ctx.close();
     fs.rmSync(profile, { recursive: true, force: true });
   };
@@ -195,8 +206,9 @@ async function openRoom(pw, { dpr, hash = "" }) {
       fs.rmSync(film.dir, { recursive: true, force: true });
       throw new Struck(film.name);
     }
+    fs.writeFileSync(path.join(film.dir, "take.json"), JSON.stringify({ take, seed }));
   };
-  return { ctx, page, cdp, problems, close, done };
+  return { ctx, page, cdp, problems, close, done, dpr };
 }
 class Struck extends Error {}
 
@@ -266,13 +278,14 @@ function readTimecode(png, dpr) {
   return v / 10;
 }
 
-// One scene on film: frames go through ffmpeg (crop away the time code, Lanczos down to W×H) into WORK/<name>/, with
+// One scene on film: frames go through ffmpeg (crop away the time code, Lanczos down to W wide) into WORK/<name>/, with
 // times.json holding each frame's moment in ms of the scene's own (virtual) time.
 class Film {
   constructor(room, name, region) {
     Object.assign(this, room);
     this.name = name;
-    Object.assign(this, framing(region));
+    this.region = region;
+    Object.assign(this, framing(region, room.dpr));
     this.dir = path.join(WORK, name);
     fs.rmSync(this.dir, { recursive: true, force: true });
     fs.mkdirSync(this.dir, { recursive: true });
@@ -310,7 +323,7 @@ class Film {
     log(`${this.name}: ${this.times.length} frames over ${(this.times.at(-1) / 1000).toFixed(2)} s (${this.shots} shots, ${this.misreads} without a readable time code${this.flashes ? `, ${this.flashes} lightning` : ""})`);
   }
   async capture() {
-    const ff = spawn("ffmpeg", ["-loglevel", "error", "-f", "image2pipe", "-c:v", "png", "-i", "-", "-vf", `crop=${2 * W}:${2 * H}:0:${this.top},scale=${W}:${H}:flags=lanczos`, "-start_number", "0", path.join(this.dir, "%05d.png")], { stdio: ["pipe", "inherit", "inherit"] });
+    const ff = spawn("ffmpeg", ["-loglevel", "error", "-f", "image2pipe", "-c:v", "png", "-i", "-", "-vf", `crop=iw:ih-${this.top}:0:${this.top},scale=${this.out.w}:${this.out.h}:flags=lanczos`, "-start_number", "0", path.join(this.dir, "%05d.png")], { stdio: ["pipe", "inherit", "inherit"] });
     const times = [];
     let pending = null;
     let last = -Infinity;
@@ -375,9 +388,9 @@ const SCENES = {
   // The room as a visitor finds it, but with the lantern and the PC switched off for the opening; they come on, and the
   // Career quest cartridge goes into the console. (The ceiling light's cord is left alone: its flicker on reads as a
   // glitch in a GIF, and every flicker is a whole new frame.)
-  async room(pw) {
+  async room(pw, { take }) {
     const region = { x: 0, y: 3, w: 1600 };
-    const room = await openRoom(pw, { dpr: framing(region).dpr });
+    const room = await openRoom(pw, { dpr: framing(region).dpr, take });
     const { page } = room;
     await page.waitForTimeout(1200);
     await clickOn(page, ".hot-lantern");
@@ -423,16 +436,16 @@ const SCENES = {
 
   // GRIMBYTE calls from the room's monitor while the room is idle (the call is started at once, under automation).
   // Before it, the room as a first-time visitor sees it is kept at 2× for the still (poster.png).
-  async call(pw) {
+  async call(pw, { take }) {
     const region = { x: 800, y: 300, w: 800 };
-    const room = await openRoom(pw, { dpr: framing(region).dpr });
+    const room = await openRoom(pw, { dpr: framing(region).dpr, take });
     const { page } = room;
     await page.mouse.move(...AWAY);
     await page.waitForFunction(() => globalThis.__pcCalls?.why?.idle, null, { timeout: 30000, polling: 200 });
     await page.waitForTimeout(1500);
     const shot = await page.screenshot({ type: "png" });
-    const top = Math.round(3 * framing(region).dpr);
-    const fullW = VIEW.width * framing(region).dpr;
+    const top = Math.round(3 * room.dpr);
+    const fullW = VIEW.width * room.dpr;
     execFileSync("ffmpeg", ["-loglevel", "error", "-y", "-f", "image2pipe", "-c:v", "png", "-i", "-", "-vf", `crop=${fullW}:${Math.round((fullW * H) / W)}:0:${top},scale=${2 * W}:${2 * H}:flags=lanczos`, path.join(WORK, "poster.png")], { input: shot });
     const film = new Film(room, "call", region);
     await film.roll(8);
@@ -445,9 +458,12 @@ const SCENES = {
 
   // AGENT.EXE on the PC: the visitor types one of its suggested questions and GRIMBYTE answers it with the language
   // model on the graphics card. Typing is filmed slowed down; the answer in real time (its timings are on screen).
-  async agent(pw, text) {
-    const region = { x: 366, y: 183, w: 560 };
-    const room = await openRoom(pw, { dpr: framing(region).dpr, hash: "#/pc/agent" });
+  // The PC is used in a smaller window than the room is filmed in: its terminal keeps a 16 px font and wraps at fewer
+  // columns there, so the close-up of the glass shows larger text (the site still counts the window as a computer's,
+  // and AGENT.EXE runs). The whole glass is filmed; the cut frames each part of the run in it (marks.json).
+  async agent(pw, { take, text }) {
+    const view = { width: 1100, height: 619 };
+    const room = await openRoom(pw, { dpr: 4.5, hash: "#/pc/agent", view, take });
     const { page } = room;
     const prompt = (re, timeout = 120000) =>
       page.waitForFunction(
@@ -477,21 +493,33 @@ const SCENES = {
     await enter("CLS");
     await prompt(/GRIMBYTE>/);
     await page.waitForTimeout(1500);
+    const g = await page.locator(".focus.is-open .dos-glass").boundingBox();
+    if (!g || g.width < 260) die(`agent: the PC's glass is not where it should be (${JSON.stringify(g)})`);
+    const region = { x: Math.round(g.x - 12), y: Math.round(g.y - 10), w: Math.round(g.width + 24), h: Math.round(g.height + 20) };
+    const cols = await page.evaluate(() => +getComputedStyle(document.querySelector("[style*='--cols']")).getPropertyValue("--cols"));
     const before = await page.evaluate(() => (globalThis.__agent?.log || []).filter((e) => e.type === "answer").length);
-    // the moments the trace and the answer are painted, on the page's own clock (the time code's): while the model
-    // runs, the graphics card paints late, so the page's clock, not this process's, says when they are seen
-    await page.evaluate(() => {
+    // the moments the trace and the answer are painted, and where the answer stands on the glass, on the page's own
+    // clock (the time code's): while the model runs, the graphics card paints late, so the page's clock, not this
+    // process's, says when they are seen
+    await page.evaluate((top) => {
       const log = document.querySelector(".focus.is-open .dos-log");
-      const marks = (window.__marks = {});
+      const marks = (window.__marks = { at: [] });
       const look = () => {
         const s = log.innerText;
         const now = performance.now();
         if (/· picking a tool/.test(s)) marks.asked ??= now;
         if (/· tool: /.test(s)) marks.traced ??= now;
-        if (/· answered in /.test(s)) marks.answered ??= now;
+        const done = [...log.children].find((l) => /^· answered in /.test(l.textContent));
+        if (done) marks.answered ??= now;
+        const answer = done?.nextElementSibling;
+        if (answer) {
+          const a = done.getBoundingClientRect();
+          const b = answer.getBoundingClientRect();
+          marks.at.push([now, a.top - top, b.bottom - top]);
+        }
       };
       new MutationObserver(() => requestAnimationFrame(look)).observe(log, { childList: true, subtree: true, characterData: true });
-    });
+    }, region.y);
     const film = new Film(room, "agent", region);
     await film.roll(5);
     let t = 700;
@@ -508,25 +536,71 @@ const SCENES = {
     film.every = 300;
     await page.waitForFunction((n) => (globalThis.__agent?.log || []).filter((e) => e.type === "answer").length > n, before, { timeout: 300000, polling: 100 });
     await prompt(/GRIMBYTE>/);
+    await sleep(900);
+    // what follows the answer (its sources, a quip, a suggestion) pushes its first lines off the glass: scrolled back
+    // to its "answered in" line, as a visitor rereading it would
+    await page.evaluate((top) => {
+      const scroll = document.querySelector(".focus.is-open .dos-scroll");
+      const done = [...document.querySelectorAll(".focus.is-open .dos-log > *")].find((l) => /^· answered in /.test(l.textContent));
+      const pad = parseFloat(getComputedStyle(scroll).paddingTop) || 0;
+      scroll.scrollBy({ top: done.getBoundingClientRect().top - scroll.getBoundingClientRect().top - pad, behavior: "instant" });
+      const now = performance.now();
+      window.__marks.scrolled = now;
+      window.__marks.at.push([now, done.getBoundingClientRect().top - top, done.nextElementSibling.getBoundingClientRect().bottom - top]);
+    }, region.y);
     await sleep(2500);
     await film.cut();
     const marks = await page.evaluate(() => window.__marks);
-    if (!marks.asked || !marks.traced || !marks.answered) die(`agent: the run was not seen whole (${JSON.stringify(marks)})`);
-    const [asked, traced, answered] = [marks.asked, marks.traced, marks.answered].map((v) => Math.round(v - film.v0));
+    if (!marks.asked || !marks.traced || !marks.answered || !marks.scrolled || !marks.at.length) die(`agent: the run was not seen whole (${JSON.stringify(marks)})`);
+    const v = (ms) => Math.round(ms - film.v0);
+    // where the answer stands, in the frames' pixels: the "answered in" line's top and the answer's bottom
+    const px = film.out.w / region.w;
+    const at = marks.at.map(([ms, top, bottom]) => [v(ms), Math.round(top * px), Math.round(bottom * px)]);
     const a = await page.evaluate(() => globalThis.__agent.log.filter((e) => e.type === "answer").at(-1));
-    fs.writeFileSync(path.join(film.dir, "answer.json"), JSON.stringify({ q: a.q, text: a.text, files: a.files, quip: a.quipText || null, asked, traced, answered }, null, 1));
+    fs.writeFileSync(path.join(film.dir, "answer.json"), JSON.stringify({ q: a.q, text: a.text, files: a.files, quip: a.quipText || null, refused: !!a.refused, asked: v(marks.asked), traced: v(marks.traced), answered: v(marks.answered), scrolled: v(marks.scrolled), at, cols, frame: film.out }, null, 1));
     verifyAnswer(a, text);
     await room.done(film, { lightning: false });
   },
 };
 
-// GRIMBYTE's answer goes on screen only if every number in it is in the résumé
+// GRIMBYTE's answer goes on screen only if it says what the résumé's highlights say, clause by clause: each clause opens
+// with a highlight's value and has no word that highlight doesn't have (his for my, he for I, and word endings aside).
+// Written for QUESTION; another question needs its own check.
 function verifyAnswer(a, text) {
-  const facts = text["facts.html"].replace(/<[^>]+>/g, " ").replace(/&amp;/g, "&").replace(/\s+/g, " ");
-  const nums = (a.text.match(/\d[\d,.]*(?:\+|x|s)?/g) || []).map((n) => n.replace(/[.,]+$/, ""));
-  const off = nums.filter((n) => !facts.includes(n));
-  if (a.q !== QUESTION || a.refused || off.length) die(`GRIMBYTE's answer can't go on screen (${off.join(", ") || "refused"}):\n  ${a.text}`);
-  log(`agent: "${a.text}"`);
+  const list = text["facts.html"].match(/<ul class="highlights">([\s\S]*?)<\/ul>/)?.[1] || "";
+  const plain = (s) => s.replace(/<[^>]+>/g, "").replace(/&amp;/g, "&").replace(/\s+/g, " ").trim();
+  const highlights = [...list.matchAll(/<li>([\s\S]*?)<\/li>/g)].map((m) => ({ value: plain(m[1].match(/<b>([\s\S]*?)<\/b>/)?.[1] || ""), text: plain(m[1]) }));
+  const SAME = { his: "my", he: "i", him: "me" };
+  const words = (s) =>
+    s
+      .toLowerCase()
+      .replace(/\[\d+\]/g, " ")
+      .replace(/[–—]/g, "-")
+      .replace(/(\d),(\d)/g, "$1$2")
+      .replace(/[()[\],.;:!?"“”]/g, " ")
+      .split(/\s+/)
+      .filter(Boolean)
+      .map((w) => SAME[w] || w.replace(/(ing|ed|es|s)$/, ""));
+  const FILLER = new Set(["a", "an", "the", "and", "of", "in", "for", "at", "to", "with", "have", "ha", "had"]);
+  const why = [];
+  if (a.q !== QUESTION) why.push(`it answers "${a.q}"`);
+  if (a.refused) why.push("it refused");
+  if (!highlights.length) why.push("the résumé's highlights were not found");
+  const body = a.text.replace(/^\s*(?:his|jeffrey(?: groneberg)?'s) highlights (?:include|are)\s*:?\s*/i, "");
+  if (body === a.text) why.push("it doesn't open by naming his highlights");
+  const clauses = body.split(/,\s+(?:and\s+)?(?=\d)|\s+and\s+(?=\d)/).map((c) => c.trim()).filter(Boolean);
+  for (const c of clauses) {
+    const h = highlights.find((x) => x.value && words(c).join(" ").startsWith(words(x.value).join(" ")));
+    if (!h) {
+      why.push(`"${c}" is none of the highlights`);
+      continue;
+    }
+    const known = new Set(words(h.text));
+    const extra = words(c).filter((w) => !known.has(w) && !FILLER.has(w));
+    if (extra.length) why.push(`"${c}" says ${extra.join(", ")}, which its highlight doesn't`);
+  }
+  if (why.length) die(`GRIMBYTE's answer can't go on screen: ${why.join("; ")}\n  ${a.text}`);
+  log(`agent: "${a.text}" (every clause is one of the résumé's highlights)`);
 }
 
 // ------------------------------------------------------------------ the cut
@@ -563,15 +637,15 @@ function shot(scene, at, pieces, more = {}) {
   }
   return { scene, from: at, to: more.to ?? T, map, ...more };
 }
-// the moment of the scene a shot shows at T
-function sceneTime(s, T) {
-  for (const p of s.map) if (T < p.T1) return p.a + ((Math.max(T, p.T0) - p.T0) / (p.T1 - p.T0)) * (p.b - p.a);
-  return s.map.at(-1).b;
+// the moment of the scene a shot shows at T, and which of its pieces that is
+function sceneAt(s, T) {
+  for (const [i, p] of s.map.entries()) if (T < p.T1) return { ms: p.a + ((Math.max(T, p.T0) - p.T0) / (p.T1 - p.T0)) * (p.b - p.a), piece: i };
+  return { ms: s.map.at(-1).b, piece: s.map.length - 1 };
 }
 
 function edit(agent, marks) {
   // the agent's run: the question typed, the trace, the answer (their moments come from its film)
-  const A = { asked: agent.asked, traced: agent.traced, answered: agent.answered };
+  const A = { asked: agent.asked, traced: agent.traced, scrolled: agent.scrolled };
   const t = {};
   const shots = [];
   // The cards (the hook and the call to action) stand on the dark room out of focus, a little larger so the blur
@@ -598,16 +672,24 @@ function edit(agent, marks) {
   const call = shot("call", t.call, [[1400, 4300]]);
   shots.push(call);
   // 4 · cut into the PC's glass: the question typed, the trace, the answer, held to be read; a short dissolve over
-  // each jump in the agent's time (over text on a still glass, so it stays cheap)
+  // each jump in the agent's time (over text on a still glass, so it stays cheap). The glass is filmed whole, taller
+  // than the GIF: the question and the trace are framed from its top, the answer (with its "answered in" line) where
+  // it stands once the glass is scrolled back to it
   t.agent = call.to;
+  const hold = A.scrolled + 450;
   const agentShot = shot("agent", t.agent, [
     [250, A.asked + 600],
     [A.traced - 120, A.traced + 650],
-    [A.answered - 100, A.answered + 450],
+    [A.scrolled + 50, hold],
   ]);
-  agentShot.to += 3.1;
+  agentShot.to += 4.1;
   agentShot.look = () => ({ glass: 1 });
   agentShot.dissolves = agentShot.map.slice(1).map((p) => p.T0);
+  const frameH = agent.frame?.h ?? H;
+  const block = (agent.at || []).filter(([ms]) => ms <= hold).at(-1);
+  // the answer's view starts just above its "answered in" line, so no part of the line before it shows
+  const answerY = block ? Math.round(Math.max(0, Math.min(frameH - H, block[1] - 6))) : 0;
+  agentShot.views = [0, 0, answerY];
   shots.push(agentShot);
   // 5 · cut to the call to action; then the words change back to the hook
   t.end = agentShot.to;
@@ -649,10 +731,15 @@ function frameAt(E, T) {
   for (const s of E.shots) {
     if (T < s.from || T >= s.to) continue;
     const look = { blur: 0, bright: 1, sat: 1, scale: 1, ox: 0.5, oy: 0.5, glass: 0, ...(s.look ? s.look(T) : {}) };
-    const ms = sceneTime(s, T);
+    const { ms, piece } = sceneAt(s, T);
+    const view = (i) => s.views?.[i] ?? 0;
     let prev = null;
-    for (const d of s.dissolves || []) if (T >= d && T < d + 0.15) prev = { k: (T - d) / 0.15, ms: sceneTime(s, d - 0.001) };
-    layers.push({ scene: s.scene, ms, o: 1, ...look, prev });
+    for (const d of s.dissolves || []) {
+      if (T < d || T >= d + 0.15) continue;
+      const p = sceneAt(s, d - 0.001);
+      prev = { k: (T - d) / 0.15, ms: p.ms, y: view(p.piece) };
+    }
+    layers.push({ scene: s.scene, ms, y: view(piece), o: 1, ...look, prev });
   }
   // text rises in over 0.3 s and goes in 0.15 s; at a cut (out at its shot's end) it goes at once
   const cuts = new Set(E.cuts);
@@ -684,9 +771,14 @@ const STAGE_CSS = `
   html, body { margin: 0; background: var(--night); }
   .stage { position: relative; width: ${W}px; height: ${H}px; overflow: hidden; color: var(--paper);
     font-family: "M PLUS Rounded 1c", sans-serif; -webkit-font-smoothing: antialiased; text-rendering: geometricPrecision; }
-  .layer, .layer img, .layer .prev { position: absolute; inset: 0; width: ${W}px; height: ${H}px; display: block; }
+  .layer { position: absolute; inset: 0; width: ${W}px; height: ${H}px; }
+  /* a frame taller than the GIF (the PC's glass) is placed by its view; the stage cuts it off */
+  .layer img { position: absolute; left: 0; top: 0; width: ${W}px; height: auto; display: block; }
+  /* the PC's glass fades out under a cut-off row: at the bottom, and at the top when the view starts inside the glass */
   .layer .glass { position: absolute; left: 0; right: 0; bottom: 0; height: 44px;
     background: linear-gradient(to bottom, rgb(19 32 42 / 0), rgb(19 32 42 / 0.97) 85%); }
+  .layer .glass-top { position: absolute; left: 0; right: 0; top: 0; height: 30px;
+    background: linear-gradient(to top, rgb(19 32 42 / 0), rgb(19 32 42 / 0.97) 75%); }
   .t { position: absolute; margin: 0; opacity: 0; will-change: transform, opacity; }
   .shadow { text-shadow: 0 3px 0 rgb(26 14 48 / 0.55), 0 8px 24px rgb(0 0 0 / 0.6); }
   #scrim { left: 0; right: 0; bottom: 0; height: 200px;
@@ -717,9 +809,9 @@ function stageHtml() {
   const { hook, cart, room, agent, end } = COPY;
   return `<!doctype html><html lang="en"><head><meta charset="utf-8"><style>${STAGE_CSS}</style></head><body>
 <div class="stage" id="stage">
-  <div class="layer" id="L0"><img alt=""><img class="prev" alt=""><div class="glass"></div></div>
-  <div class="layer" id="L1"><img alt=""><img class="prev" alt=""><div class="glass"></div></div>
-  <div class="layer" id="L2"><img alt=""><img class="prev" alt=""><div class="glass"></div></div>
+  <div class="layer" id="L0"><img alt=""><img class="prev" alt=""><div class="glass"></div><div class="glass-top"></div></div>
+  <div class="layer" id="L1"><img alt=""><img class="prev" alt=""><div class="glass"></div><div class="glass-top"></div></div>
+  <div class="layer" id="L2"><img alt=""><img class="prev" alt=""><div class="glass"></div><div class="glass-top"></div></div>
   <div class="t" id="scrim"></div>
   <p class="t cap shadow" id="cap-room">${room.lines.join("<br>")}</p>
   <p class="t cap shadow" id="cap-cart1">${cart.main}</p>
@@ -779,7 +871,7 @@ function frameIndex(times, ms) {
   return lo > 0 && Math.abs(times[lo - 1] - ms) <= Math.abs(times[lo] - ms) ? lo - 1 : lo;
 }
 
-async function compose(pw) {
+async function compose(pw, text) {
   const times = {};
   for (const s of ["room", "call", "agent"]) {
     const f = path.join(WORK, s, "times.json");
@@ -787,6 +879,8 @@ async function compose(pw) {
     times[s] = JSON.parse(fs.readFileSync(f, "utf8"));
   }
   const agent = JSON.parse(fs.readFileSync(path.join(WORK, "agent", "answer.json"), "utf8"));
+  // the answer on film is checked again against the résumé as it is now
+  verifyAnswer(agent, text);
   const marks = JSON.parse(fs.readFileSync(path.join(WORK, "room", "marks.json"), "utf8"));
   const E = edit(agent, marks);
   const fonts = await fetchFonts();
@@ -801,7 +895,7 @@ async function compose(pw) {
     const T = i / FPS;
     const f = frameAt(E, T);
     const state = {
-      layers: f.layers.map((l) => ({ ...l, src: src(l.scene, l.ms), prevSrc: l.prev ? src(l.scene, l.prev.ms) : null, prevO: l.prev ? 1 - EASE.cam(l.prev.k) : 0 })),
+      layers: f.layers.map((l) => ({ ...l, src: src(l.scene, l.ms), prevSrc: l.prev ? src(l.scene, l.prev.ms) : null, prevY: l.prev?.y ?? 0, prevO: l.prev ? 1 - EASE.cam(l.prev.k) : 0 })),
       els: f.els,
     };
     await page.evaluate(async ({ layers, els }) => {
@@ -816,15 +910,18 @@ async function compose(pw) {
           img.src = l.src;
           waits.push(img.decode());
         }
+        img.style.top = `${-l.y}px`;
         prev.style.display = l.prevSrc ? "block" : "none";
         if (l.prevSrc) {
           if (prev.getAttribute("src") !== l.prevSrc) {
             prev.src = l.prevSrc;
             waits.push(prev.decode());
           }
+          prev.style.top = `${-l.prevY}px`;
           prev.style.opacity = l.prevO;
         }
         el.querySelector(".glass").style.opacity = l.glass;
+        el.querySelector(".glass-top").style.opacity = l.glass && l.y > 0 ? 1 : 0;
         el.style.opacity = l.o;
         el.style.transformOrigin = `${l.ox * 100}% ${l.oy * 100}%`;
         el.style.transform = l.scale !== 1 ? `scale(${l.scale})` : "none";
@@ -855,8 +952,10 @@ async function poster(page, cdp) {
     L.style.display = "block";
     L.style.opacity = 1;
     L.querySelector("img").src = "/f/poster.png";
+    L.querySelector("img").style.top = "0px";
     L.querySelector(".prev").style.display = "none";
     L.querySelector(".glass").style.opacity = 0;
+    L.querySelector(".glass-top").style.opacity = 0;
     const show = (id, css = "") => {
       document.getElementById(id).style.cssText = `opacity:1;${css}`;
     };
@@ -901,7 +1000,7 @@ if (STEPS.has("film")) {
     for (let take = 1; ; take++) {
       log(`filming ${name}${take > 1 ? ` (take ${take})` : ""}…`);
       try {
-        await scene(pw, text);
+        await scene(pw, { take, text });
         break;
       } catch (e) {
         if (!(e instanceof Struck) || take >= 4) throw e;
@@ -910,5 +1009,5 @@ if (STEPS.has("film")) {
     }
   }
 }
-if (STEPS.has("compose")) await compose(pw);
+if (STEPS.has("compose")) await compose(pw, text);
 if (STEPS.has("encode")) encode();

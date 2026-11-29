@@ -5,14 +5,15 @@
 //   setTimeout/setInterval follow it. make.mjs slows it down while it films (window.__roomgif.warp(k)) and slows the
 //   CSS and Web Animations by the same factor through DevTools (Animation.setPlaybackRate), so a frame that takes the
 //   machine longer to draw is never a dropped frame in the GIF.
-// - A fixed seed for Math.random, so the street, the rain and the room's own choices repeat from run to run.
+// - A fixed seed for Math.random (one per take), so the street, the rain and the room's own choices repeat from run to
+//   run.
 // - A silent speechSynthesis (the room itself starts with both sound switches off under automation).
 // - A time code: a strip of 32 cells, 2 px high, that carries the virtual time of the frame it is painted in. make.mjs
 //   reads it back from every screenshot to put the frame at its exact moment, and crops it away.
 // - A count of lightning flashes while a scene is filmed, so make.mjs can film a struck scene again.
 (() => {
-  // mulberry32
-  let seed = 0x5eed2026;
+  // mulberry32, seeded per take by make.mjs
+  let seed = (window.__roomgifSeed ?? 0x5eed2026) | 0;
   Math.random = () => {
     seed = (seed + 0x6d2b79f5) | 0;
     let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
