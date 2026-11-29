@@ -3,10 +3,11 @@
 // assets/room.gif, an 840×470 advert that loops, and assets/room-still.jpg, its poster for visitors who prefer reduced
 // motion. With --video it makes the LinkedIn video instead: the same room in its own, shorter cut at 1920×1080 and
 // 60 fps, where GRIMBYTE, the robot in the PC, greets the viewer and explains the page in his own voice and words, with
-// captions that pop up as he speaks. It is written to $TMPDIR/room-gif/video/jeffrey-groneberg-room.mp4, with the
-// captions as an .srt beside it, and is not part of the repository. --video=vertical makes the same video at 1080×1920
-// for Reels, Shorts and TikTok (…/room-gif/vertical/jeffrey-groneberg-room-vertical.mp4), every shot placed for a
-// portrait screen and its text kept clear of those apps' own buttons and captions.
+// captions that pop up as he speaks, over a synthwave track in the public domain (MUSIC) whose beat the cuts follow.
+// It is written to $TMPDIR/room-gif/video/jeffrey-groneberg-room.mp4, with the captions as an .srt beside it, and is
+// not part of the repository. --video=vertical makes the same video at 1080×1920 for Reels, Shorts and TikTok
+// (…/room-gif/vertical/jeffrey-groneberg-room-vertical.mp4), every shot placed for a portrait screen and its text kept
+// clear of those apps' own buttons and captions.
 //
 // Needs Node 22+, Playwright with its Chromium (npm install -g playwright && npx playwright install chromium; a global
 // install is found through `npm root -g`, or set NODE_PATH to the node_modules that has it), and ffmpeg, gifski and
@@ -20,6 +21,7 @@
 //   node scripts/room-gif/make.mjs film --only=call   film one scene again: room, call or agent
 //   node scripts/room-gif/make.mjs --video            the LinkedIn video (the same steps; its frames in …/room-gif/video)
 //   node scripts/room-gif/make.mjs --video=vertical   the 9:16 video (its frames in …/room-gif/vertical)
+//   node scripts/room-gif/make.mjs --video sound encode   a video's sound again (voice and music), without new frames
 //
 // Each scene opens the room in a fresh browser profile, silent: the room starts with both sound switches off under
 // automation, and warp.js stubs speech (for the video's call, with a stand-in that times GRIMBYTE's line by his real
@@ -28,7 +30,8 @@
 // needs to draw it; a scene struck by lightning is filmed again, and one with a script error or a failed file stops the
 // run. Before anything is filmed, every caption, the question and GRIMBYTE's lines are checked against the live site's
 // own words, and GRIMBYTE's answer goes on screen only if it restates the résumé's highlights in their own words
-// (answer.mjs; node --test scripts/room-gif/answer.test.mjs tests that check).
+// (answer.mjs; node --test scripts/room-gif/answer.test.mjs tests that check). The video's music is fetched once into
+// its work folder and mixed under his voice by music.mjs (node --test scripts/room-gif/music.test.mjs tests the mix).
 
 import fs from "node:fs";
 import os from "node:os";
@@ -40,6 +43,7 @@ import { spawn, spawnSync, execFileSync } from "node:child_process";
 import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 import { answerProblems } from "./answer.mjs";
+import { mix, lowEndEntry } from "./music.mjs";
 
 const argv = process.argv.slice(2);
 // --video: the 16:9 video; --video=vertical: the 9:16 one, for Reels, Shorts and TikTok
@@ -124,6 +128,18 @@ const VOICE_OVER = {
   dare: { text: "Click the monitor. I dare you.", from: ["pc-calls.js", 'text: "Click the monitor. I dare you."'], em: { monitor: "hot", dare: "shake" } },
 };
 const CALL_VIDEO = "1994";
+// The videos' music: "New Gods" by HoliznaCC0 (Waves Of Nostalgia 2), an instrumental synthwave track its artist
+// dedicated to the public domain (CC0 1.0; check() makes sure its page still says so). Its intro is a soft pulsing
+// pad, and its beat comes in at 4.000 s, on a downbeat, at 120 bpm: GRIMBYTE greets the viewer over the intro, the beat
+// lands on the cut to the room, and the cuts after it fall on its beats.
+const MUSIC = {
+  title: "New Gods",
+  artist: "HoliznaCC0",
+  page: "https://freemusicarchive.org/music/holiznacc0/waves-of-nostalgia-2/new-gods/",
+  file: "https://files.freemusicarchive.org/storage-freemusicarchive-org/tracks/4s9gpMh7oy2wb9SytLpROJRogHKexUJXGqSVWgdT.mp3",
+  beatIn: 4.0,
+  bpm: 120,
+};
 
 const PAGES = {
   "index.html": SITE,
@@ -150,6 +166,7 @@ async function check() {
   if (!JSON.parse(text["index.json"]).candidates?.some((c) => c.q === QUESTION)) missing.push(`AGENT.EXE's question bank no longer has "${QUESTION}"`);
   for (const id of VIDEO ? [CALL_VIDEO] : [CALL]) if (!new RegExp(`id: "${id}"`).test(text["pc-calls.js"])) missing.push(`GRIMBYTE has no call "${id}" (pc-calls.js)`);
   if (VIDEO) for (const [id, v] of Object.entries(VOICE_OVER)) if (!flat(text[v.from[0]]).includes(v.from[1])) missing.push(`voice-over ${id}: "${v.from[1]}" in ${v.from[0]}`);
+  if (VIDEO && !(await fetchText(MUSIC.page)).includes("creativecommons.org/publicdomain/zero/1.0")) missing.push(`the music, "${MUSIC.title}", is no longer CC0 on its page (${MUSIC.page})`);
   if (missing.length) die(`The site no longer says what the ${VIDEO ? "video" : "GIF"} claims:\n  ${missing.join("\n  ")}`);
   log("copy: every caption is on the live site");
   return text;
@@ -791,6 +808,14 @@ function sceneAt(s, T) {
   for (const [i, p] of s.map.entries()) if (T < p.T1) return { ms: p.a + ((Math.max(T, p.T0) - p.T0) / (p.T1 - p.T0)) * (p.b - p.a), piece: i };
   return { ms: s.map.at(-1).b, piece: s.map.length - 1 };
 }
+// a shot played on until T: its last piece runs on at its own speed (past the end of its film, the last frame holds)
+function until(s, T) {
+  const p = s.map.at(-1);
+  if (T > p.T1 && p.T1 > p.T0) p.b += ((T - p.T1) * (p.b - p.a)) / (p.T1 - p.T0);
+  p.T1 = Math.max(p.T1, T);
+  s.to = Math.max(s.to, T);
+  return s;
+}
 
 function edit(agent, marks) {
   // the agent's run: the question typed, the trace, the answer (their moments come from its film)
@@ -881,7 +906,7 @@ function agentShotOf(agent, at, pieces) {
   return s;
 }
 
-// The video's cut (about 22 s, short enough to be watched to the end in a feed): the same scenes, timed to GRIMBYTE's
+// The video's cut (about 24 s, short enough to be watched to the end in a feed): the same scenes, timed to GRIMBYTE's
 // voice-over (vo, from grimLines()) and to the line the room makes him say on the monitor (said, from the call's
 // said.json). Jeffrey's own words stay where he says something about himself (the hook, the room, the career, the call
 // to action); where GRIMBYTE talks off screen, his captions; on the monitor, his own bubble. No loop: it ends on the
@@ -908,23 +933,33 @@ function editVideo(agent, marks, said, vo) {
     subs.push({ at: from, end: at, text: VOICE_OVER[id].text });
     return at;
   };
-  // 1 · the hook, while GRIMBYTE greets whoever is watching
+  // 1 · the hook, while GRIMBYTE greets whoever is watching, over the music's intro
   let at = say("hello", 0.25);
   at = say("visitor", at + 0.2);
   t.room = at + 0.1;
+  // the music's beat comes in on the cut to the room (soundTrack()); a later cut waits for the next beat
+  const beat = 60 / MUSIC.bpm;
+  const onBeat = (T) => t.room + Math.ceil((T - t.room) / beat - 1e-6) * beat;
   shots.push(shot("room", 0, [[0, 0]], { to: t.room, look: () => soft }));
-  // 2 · the room comes alive, the cartridge goes in, the TV boots (at twice the speed) into the career map
+  // 2 · the room comes alive, the cartridge goes in, the TV boots (at twice the speed) into the career map. The
+  // cartridge clicks in on a beat: the room's first moments are trimmed for it (up to 0.2 s), or else played a little
+  // slower (at most 0.3 s longer); the map stays until the next beat.
+  const seat = (marks.seated - 25) / 1000;
+  const over = seat % beat;
+  const [trim, pace] = over < 0.2 ? [over, 1] : [0, seat / (seat - over + beat)];
   const room = shot("room", t.room, [
-    [0, marks.seated - 25],
+    [trim * 1000, marks.seated - 25, pace],
     [boot - 150, boot + 2100, 2],
     [boot + 2100, boot + 3000],
   ]);
+  until(room, onBeat(room.to));
   shots.push(room);
   // 3 · GRIMBYTE on the monitor, saying his line where the room makes him say it; his bubble shows it
   t.call = room.to;
   const s0 = said[0].t;
   const s1 = Math.max(...said.map((s) => s.end ?? s.t + s.ms));
   const call = shot("call", t.call, [[s0 - 350, s1 + 250]]);
+  until(call, onBeat(call.to));
   shots.push(call);
   for (const s of said) voice.push({ file: s.file, at: t.call + (s.t - (s0 - 350)) / 1000, len: ((s.end ?? s.t + s.ms) - s.t) / 1000 });
   subs.push({ at: t.call + 0.35, end: t.call + (s1 - s0 + 350) / 1000, text: said.map((s) => s.text).join(" ") });
@@ -937,12 +972,12 @@ function editVideo(agent, marks, said, vo) {
     [A.traced - 120, A.traced + 650],
     [A.scrolled + 50, A.scrolled + 450],
   ]);
-  agentShot.to = Math.max(agentShot.to + 0.8, at + 0.7);
+  agentShot.to = onBeat(Math.max(agentShot.to + 0.8, at + 0.7));
   shots.push(agentShot);
-  // 5 · the call to action, and his dare
+  // 5 · the call to action, and his dare; the music fades out under the last beats
   t.end = agentShot.to;
   at = say("dare", t.end + 0.45);
-  const endShot = shot("room", t.end, [[0, 0]], { to: at + 0.8, look: () => soft });
+  const endShot = shot("room", t.end, [[0, 0]], { to: onBeat(at + 1.3), look: () => soft });
   shots.push(endShot);
   const total = endShot.to;
 
@@ -1241,7 +1276,9 @@ function frameIndex(times, ms) {
   return lo > 0 && Math.abs(times[lo - 1] - ms) <= Math.abs(times[lo] - ms) ? lo - 1 : lo;
 }
 
-async function compose(pw, text) {
+// The cut, from the films: the GIF's (edit) or a video's (editVideo, for the vertical one placed by verticalize), with
+// the frames' moments of each scene
+async function cutOf(pw, text) {
   const times = {};
   for (const s of ["room", "call", "agent"]) {
     const f = path.join(WORK, s, "times.json");
@@ -1254,6 +1291,11 @@ async function compose(pw, text) {
   const marks = JSON.parse(fs.readFileSync(path.join(WORK, "room", "marks.json"), "utf8"));
   let E = VIDEO ? editVideo(agent, marks, JSON.parse(fs.readFileSync(path.join(WORK, "call", "said.json"), "utf8")), await grimLines(pw)) : edit(agent, marks);
   if (VERTICAL) E = verticalize(E, Object.fromEntries(["room", "call", "agent"].map((s) => [s, JSON.parse(fs.readFileSync(path.join(WORK, s, "film.json"), "utf8"))])));
+  return { E, times };
+}
+
+async function compose(pw, text) {
+  const { E, times } = await cutOf(pw, text);
   const fonts = await fetchFonts();
   const { browser, page } = await stagePage(pw, fonts);
   const cdp = await page.context().newCDPSession(page);
@@ -1366,7 +1408,7 @@ async function compose(pw, text) {
     ff.stdin.end();
     const [code] = await once(ff, "close");
     if (code !== 0) die("ffmpeg failed on the video's master");
-    voiceTrack(E);
+    await soundTrack(E);
   } else await poster(page, cdp);
   await browser.close();
   log(`compose: ${n} frames at ${FPS} fps (${E.total.toFixed(2)} s)`);
@@ -1419,22 +1461,61 @@ function encode() {
 // traces on the dark cards)
 const QUALITY = { q: 80, motion: 100, lossy: 60 };
 
-// The video's sound: GRIMBYTE's voice alone, every sentence where the cut puts it (48 kHz, WORK/voice.wav), and his
-// lines with their times as captions for LinkedIn (.srt beside the video)
-function voiceTrack(E) {
+// The video's sound (48 kHz, WORK/mix.wav): GRIMBYTE's voice, every sentence where the cut puts it, with the music
+// under it (music.mjs mix()), its beat on the cut to the room; and his lines with their times as captions (.srt beside
+// the video)
+async function soundTrack(E) {
   const SR = 48000;
   const n = Math.round(E.total * SR);
-  const mix = new Float32Array(n);
+  const decode = (file, ch, args = []) => {
+    const raw = execFileSync("ffmpeg", ["-v", "error", ...args, "-i", file, "-f", "f32le", "-ac", String(ch), "-ar", String(SR), "-"], { maxBuffer: 1 << 30 });
+    return new Float32Array(raw.buffer.slice(raw.byteOffset, raw.byteOffset + raw.length));
+  };
+  const voice = new Float32Array(n);
   for (const v of E.voice) {
-    const raw = execFileSync("ffmpeg", ["-v", "error", "-i", v.file, "-f", "f32le", "-ac", "1", "-ar", String(SR), "-"], { maxBuffer: 1 << 28 });
-    const s = new Float32Array(raw.buffer.slice(raw.byteOffset, raw.byteOffset + raw.length));
+    const s = decode(v.file, 1);
     const at = Math.round(v.at * SR);
     const len = Math.min(s.length, Math.round(v.len * SR), n - at);
     // a sentence cut short (the call ended over it) fades out in 15 ms instead of clicking
     const fade = len < s.length ? Math.round(0.015 * SR) : 0;
-    for (let i = 0; i < len; i++) mix[at + i] += s[i] * Math.min(1, (len - i) / (fade || 1));
+    for (let i = 0; i < len; i++) voice[at + i] += s[i] * Math.min(1, (len - i) / (fade || 1));
   }
-  execFileSync("ffmpeg", ["-v", "error", "-y", "-f", "f32le", "-ar", String(SR), "-ac", "1", "-i", "-", "-c:a", "pcm_f32le", path.join(WORK, "voice.wav")], { input: Buffer.from(mix.buffer) });
+  // the song, kept in WORK once fetched; its beat must still come in where the cut expects it
+  const song = path.join(WORK, "music.mp3");
+  if (!fs.existsSync(song)) {
+    const r = await fetch(MUSIC.file);
+    if (!r.ok) die(`the music (${MUSIC.file}): HTTP ${r.status}`);
+    fs.writeFileSync(song, Buffer.from(await r.arrayBuffer()));
+  }
+  const entry = lowEndEntry(decode(song, 1, ["-t", String(MUSIC.beatIn + 4)]), SR);
+  if (entry == null || Math.abs(entry - MUSIC.beatIn) > 0.02) die(`the music's beat comes in at ${entry} s, not at ${MUSIC.beatIn} s: has the file changed?`);
+  // from where its beat lands on the cut to the room (with silence first, if the hook is longer than its intro)
+  const from = MUSIC.beatIn - E.t.room;
+  const lr = decode(song, 2, ["-ss", String(Math.max(0, from)), "-t", String(E.total + 1)]);
+  const pre = Math.round(Math.max(0, -from) * SR);
+  const music = [new Float32Array(n), new Float32Array(n)];
+  for (let i = pre; i < n && 2 * (i - pre) + 1 < lr.length; i++) {
+    music[0][i] = lr[2 * (i - pre)];
+    music[1][i] = lr[2 * (i - pre) + 1];
+  }
+  // its intro, until the beat, under his greeting
+  const [L, R] = mix({ voice, music, sr: SR, speech: E.voice.map((v) => [v.at, v.at + v.len]), intro: E.t.room });
+  const inter = new Float32Array(2 * n);
+  const under = new Float32Array(2 * n);
+  for (let i = 0; i < n; i++) {
+    inter[2 * i] = L[i];
+    inter[2 * i + 1] = R[i];
+    under[2 * i] = L[i] - voice[i];
+    under[2 * i + 1] = R[i] - voice[i];
+  }
+  // the mix, and its two stems (his voice, the music as it sits under it) for checking or mixing anew
+  const wav = (name, ch, data) => execFileSync("ffmpeg", ["-v", "error", "-y", "-f", "f32le", "-ar", String(SR), "-ac", String(ch), "-i", "-", "-c:a", "pcm_f32le", path.join(WORK, name)], { input: Buffer.from(data.buffer) });
+  wav("mix.wav", 2, inter);
+  wav("voice.wav", 1, voice);
+  wav("music.wav", 2, under);
+  const beat = 60 / MUSIC.bpm;
+  const cuts = [...new Set(E.cuts.filter((c) => c < E.total - 1e-6).map((c) => c.toFixed(3)))].map(Number).sort((a, b) => a - b);
+  log(`sound: "${MUSIC.title}" by ${MUSIC.artist} (CC0) from ${from.toFixed(2)} s, its beat on the cut to the room at ${E.t.room.toFixed(2)} s; cuts at ${cuts.map((c) => `${c.toFixed(2)} s (beat ${((c - E.t.room) / beat).toFixed(2)})`).join(", ")}`);
   const ts = (s) => {
     const ms = Math.round(s * 1000);
     const p = (v, l = 2) => String(v).padStart(l, "0");
@@ -1443,41 +1524,41 @@ function voiceTrack(E) {
   fs.writeFileSync(MOVIE.replace(/\.mp4$/, ".srt"), E.subs.map((s, i) => `${i + 1}\n${ts(s.at)} --> ${ts(s.end)}\nGRIMBYTE: ${s.text}\n`).join("\n"));
 }
 
-// The video for LinkedIn: the master cut to 1920×1080, H.264 (High, 4:2:0, BT.709) at 60 fps, and the voice in AAC on
-// both channels, brought to -14 LUFS (measured on the stereo it will be, then set in one go) with its peaks under
-// -1 dBTP; no metadata
+// The video for LinkedIn: the master cut to 1920×1080, H.264 (High, 4:2:0, BT.709) at 60 fps, and the sound in AAC,
+// brought to -14 LUFS in one go (measured first). Its few peaks over -1.5 dBTP are held down by a limiter that works at
+// four times the sample rate, so between the samples too, and AAC's own overshoot stays under -1 dBTP; no metadata
 function encodeVideo() {
   const master = path.join(WORK, "master.mkv");
-  const voice = path.join(WORK, "voice.wav");
-  if (!fs.existsSync(master) || !fs.existsSync(voice)) die("nothing to encode: compose first");
-  const LOUD = "I=-14:TP=-1:LRA=11";
-  const STEREO = "pan=stereo|c0=c0|c1=c0";
-  const probe = spawnSync("ffmpeg", ["-hide_banner", "-i", voice, "-af", `${STEREO},loudnorm=${LOUD}:print_format=json`, "-f", "null", "-"], { encoding: "utf8" });
+  const sound = path.join(WORK, "mix.wav");
+  if (!fs.existsSync(master) || !fs.existsSync(sound)) die("nothing to encode: compose first");
+  const probe = spawnSync("ffmpeg", ["-hide_banner", "-i", sound, "-af", "loudnorm=print_format=json", "-f", "null", "-"], { encoding: "utf8" });
   const at = probe.stderr.lastIndexOf("{");
   const m = JSON.parse(probe.stderr.slice(at, probe.stderr.indexOf("}", at) + 1));
-  const norm = `loudnorm=${LOUD}:measured_I=${m.input_i}:measured_TP=${m.input_tp}:measured_LRA=${m.input_lra}:measured_thresh=${m.input_thresh}:offset=${m.target_offset}:linear=true`;
+  const norm = `volume=${(-14 - m.input_i).toFixed(2)}dB,aresample=192000,alimiter=limit=${(10 ** (-1.5 / 20)).toFixed(4)}:attack=1:release=60:level=false:latency=true`;
   const fw = Math.round(W * S);
   // the 16:9 master is 1932×1081, cut to 1920×1080; the vertical one is 1080×1920 as it is
   const crop = VERTICAL ? "" : `crop=1920:1080:${(fw - 1920) / 2}:0,`;
   const video = `[0:v]${crop}scale=out_color_matrix=bt709:out_range=tv:flags=lanczos+accurate_rnd+full_chroma_int,format=yuv420p,setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv[v]`;
-  const audio = `[1:a]${STEREO},${norm},aresample=48000[a]`;
+  // the limiter leaves its last 2 ms out: silence makes up for them, so the sound ends with the last frame
+  const samples = execFileSync("ffprobe", ["-v", "error", "-show_entries", "stream=duration_ts", "-of", "csv=p=0", sound], { encoding: "utf8" }).trim();
+  const audio = `[1:a]${norm},aresample=48000,apad=whole_len=${samples}[a]`;
   execFileSync(
     "ffmpeg",
     [
-      ...["-loglevel", "error", "-y", "-i", master, "-i", voice, "-filter_complex", `${video};${audio}`, "-map", "[v]", "-map", "[a]"],
+      ...["-loglevel", "error", "-y", "-i", master, "-i", sound, "-filter_complex", `${video};${audio}`, "-map", "[v]", "-map", "[a]"],
       ...["-c:v", "libx264", "-preset", "slow", "-crf", "16", "-profile:v", "high", "-level:v", "4.2", "-x264-params", "aq-mode=3", "-maxrate", "24M", "-bufsize", "48M", "-g", "120"],
       ...["-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709", "-color_range", "tv"],
-      ...["-c:a", "aac", "-b:a", "192k", "-shortest", "-movflags", "+faststart"],
+      ...["-c:a", "aac", "-b:a", "256k", "-movflags", "+faststart"],
       ...["-map_metadata", "-1", "-map_chapters", "-1", "-fflags", "+bitexact", "-flags:v", "+bitexact", "-flags:a", "+bitexact", MOVIE],
     ],
     { stdio: "inherit" },
   );
   const mb = (fs.statSync(MOVIE).size / 1e6).toFixed(1);
-  log(`encode: ${MOVIE} (${mb} MB, voice at ${m.input_i} LUFS brought to -14), captions in ${path.basename(MOVIE, ".mp4")}.srt`);
+  log(`encode: ${MOVIE} (${mb} MB, sound at ${m.input_i} LUFS brought to -14), captions in ${path.basename(MOVIE, ".mp4")}.srt`);
 }
 
 // ------------------------------------------------------------------ main
-const pw = STEPS.has("film") || STEPS.has("compose") ? playwright() : null;
+const pw = STEPS.has("film") || STEPS.has("compose") || STEPS.has("sound") ? playwright() : null;
 needTools(...(VIDEO ? ["ffmpeg", "ffprobe"] : ["ffmpeg", "gifski", "exiftool"]));
 fs.mkdirSync(WORK, { recursive: true });
 const text = await check();
@@ -1497,4 +1578,6 @@ if (STEPS.has("film")) {
   }
 }
 if (STEPS.has("compose")) await compose(pw, text);
+// the video's sound again, without new frames (compose makes it too)
+else if (VIDEO && STEPS.has("sound")) await soundTrack((await cutOf(pw, text)).E);
 if (STEPS.has("encode")) (VIDEO ? encodeVideo : encode)();
