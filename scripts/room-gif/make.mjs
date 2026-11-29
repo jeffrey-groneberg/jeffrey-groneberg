@@ -1,36 +1,45 @@
 #!/usr/bin/env node
 // Films the live room at https://jeffrey-groneberg.de/ and cuts it into the hero at the top of the profile README:
 // assets/room.gif, an 840×470 advert that loops, and assets/room-still.jpg, its poster for visitors who prefer reduced
-// motion.
+// motion. With --video it makes the LinkedIn video instead: the same room in its own, shorter cut at 1920×1080 and
+// 60 fps, where GRIMBYTE, the robot in the PC, greets the viewer and explains the page in his own voice and words, with
+// captions that pop up as he speaks. It is written to $TMPDIR/room-gif/video/jeffrey-groneberg-room.mp4, with the
+// captions as an .srt beside it, and is not part of the repository.
 //
 // Needs Node 22+, Playwright with its Chromium (npm install -g playwright && npx playwright install chromium; a global
 // install is found through `npm root -g`, or set NODE_PATH to the node_modules that has it), and ffmpeg, gifski and
 // exiftool on PATH (brew install ffmpeg gifski exiftool). The GRIMBYTE scene runs AGENT.EXE's language model on the
 // graphics card (WebGPU), so it needs a computer with a GPU, and it downloads the model (about 1.1 GB) into a fresh
-// browser profile on every run.
+// browser profile on every run. The video's voice is the one Chrome speaks GRIMBYTE's lines with on a Mac (Apple's
+// AVSpeechSynthesizer, through say.swift), so the video is made on a Mac with Xcode's command line tools (swiftc).
 //
 //   node scripts/room-gif/make.mjs                    film, compose and encode
 //   node scripts/room-gif/make.mjs compose encode     again from the last run's frames (kept in $TMPDIR/room-gif)
 //   node scripts/room-gif/make.mjs film --only=call   film one scene again: room, call or agent
+//   node scripts/room-gif/make.mjs --video            the LinkedIn video (the same steps; its frames in …/room-gif/video)
 //
 // Each scene opens the room in a fresh browser profile, silent: the room starts with both sound switches off under
-// automation, and warp.js stubs speech. The HUD's buttons are hidden; the name block stays. warp.js slows the page's
-// clock down while a scene is filmed, so every frame is taken at its exact moment however long the machine needs to
-// draw it; a scene struck by lightning is filmed again, and one with a script error or a failed file stops the run.
-// Before anything is filmed, every caption, the question and GRIMBYTE's call are checked against the live site's own
-// words, and GRIMBYTE's answer goes on screen only if it restates the résumé's highlights in their own words (answer.mjs;
-// node --test scripts/room-gif/answer.test.mjs tests that check).
+// automation, and warp.js stubs speech (for the video's call, with a stand-in that times GRIMBYTE's line by his real
+// voice, which is rendered to a file, never played). The HUD's buttons are hidden; the name block stays. warp.js slows
+// the page's clock down while a scene is filmed, so every frame is taken at its exact moment however long the machine
+// needs to draw it; a scene struck by lightning is filmed again, and one with a script error or a failed file stops the
+// run. Before anything is filmed, every caption, the question and GRIMBYTE's lines are checked against the live site's
+// own words, and GRIMBYTE's answer goes on screen only if it restates the résumé's highlights in their own words
+// (answer.mjs; node --test scripts/room-gif/answer.test.mjs tests that check).
 
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import zlib from "node:zlib";
+import { createHash } from "node:crypto";
 import { once } from "node:events";
-import { spawn, execFileSync } from "node:child_process";
+import { spawn, spawnSync, execFileSync } from "node:child_process";
 import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 import { answerProblems } from "./answer.mjs";
 
+const argv = process.argv.slice(2);
+const VIDEO = argv.includes("--video");
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(HERE, "../..");
 const SITE = "https://jeffrey-groneberg.de/";
@@ -38,13 +47,16 @@ const GIF = path.join(ROOT, "assets/room.gif");
 const STILL = path.join(ROOT, "assets/room-still.jpg");
 const W = 840;
 const H = 470;
-const FPS = 20;
+// the video is the same 840×470 stage drawn 2.3× as large: 1932×1081, cut to 1920×1080
+const S = VIDEO ? 2.3 : 1;
+const FPS = VIDEO ? 60 : 20;
 const VIEW = { width: 1600, height: 900 };
-// a scene keeps the frame nearest to every 25 ms of its own time (40 fps), so it can also be played at twice its speed
-const GRID = 25;
-const WORK = process.env.ROOM_GIF_WORK || path.join(os.tmpdir(), "room-gif");
+// a scene keeps the frame nearest to every 25 ms of its own time (40 fps), so it can also be played at twice its speed;
+// the video's, every 1/60 s
+const GRID = VIDEO ? 1000 / 60 : 25;
+const WORK = path.join(process.env.ROOM_GIF_WORK || path.join(os.tmpdir(), "room-gif"), VIDEO ? "video" : "");
+const MOVIE = path.join(WORK, "jeffrey-groneberg-room.mp4");
 
-const argv = process.argv.slice(2);
 const named = argv.filter((a) => !a.startsWith("--"));
 const STEPS = new Set(named.length ? named : ["film", "compose", "encode"]);
 const ONLY = argv.find((a) => a.startsWith("--only="))?.slice(7).split(",");
@@ -91,6 +103,21 @@ const COPY = {
 const QUESTION = "What are his highlights?";
 // the call GRIMBYTE makes from the room's monitor
 const CALL = "know";
+// The video's voice-over: GRIMBYTE's own lines from the live site, in his voice, each where its words are (`from`).
+// He greets whoever is watching over the hook, explains the page over AGENT.EXE and dares them at the end; in between
+// he calls from the room's monitor (CALL_VIDEO), where the room itself makes him say his line and shows it in his
+// bubble. `em` marks the words his captions play with (see grimWord()).
+const VOICE_OVER = {
+  hello: { text: "Hello there?", from: ["pc-calls.js", 'text: "Hello there?"'], em: { there: "wobble" } },
+  visitor: { text: "Is that a visitor? A real one?", from: ["pc-calls.js", 'text: "Is that a visitor? A real one?"'], em: { visitor: "big", real: "shake" } },
+  web: {
+    text: "Now the PC is a web page, and I answer questions about Jeffrey. Fine.",
+    from: ["agent-persona.js", "Now the PC is a web page, and I answer questions about Jeffrey. Fine."],
+    em: { web: "hot", page: "hot", jeffrey: "big", fine: "thud" },
+  },
+  dare: { text: "Click the monitor. I dare you.", from: ["pc-calls.js", 'text: "Click the monitor. I dare you."'], em: { monitor: "hot", dare: "shake" } },
+};
+const CALL_VIDEO = "1994";
 
 const PAGES = {
   "index.html": SITE,
@@ -98,6 +125,7 @@ const PAGES = {
   "agent.js": `${SITE}assets/js/dos/agent.js`,
   "pc-calls.js": `${SITE}assets/js/pc-calls.js`,
   "index.json": `${SITE}assets/agent/index.json`,
+  "agent-persona.js": `${SITE}assets/js/dos/agent-persona.js`,
 };
 
 async function fetchText(url) {
@@ -114,8 +142,9 @@ async function check() {
   const missing = [];
   for (const [id, c] of Object.entries(COPY)) for (const [file, words] of c.from || []) if (!flat(text[file]).includes(words)) missing.push(`${id}: "${words}" in ${file}`);
   if (!JSON.parse(text["index.json"]).candidates?.some((c) => c.q === QUESTION)) missing.push(`AGENT.EXE's question bank no longer has "${QUESTION}"`);
-  if (!new RegExp(`id: "${CALL}"`).test(text["pc-calls.js"])) missing.push(`GRIMBYTE has no call "${CALL}" (pc-calls.js)`);
-  if (missing.length) die(`The site no longer says what the GIF claims:\n  ${missing.join("\n  ")}`);
+  for (const id of VIDEO ? [CALL_VIDEO] : [CALL]) if (!new RegExp(`id: "${id}"`).test(text["pc-calls.js"])) missing.push(`GRIMBYTE has no call "${id}" (pc-calls.js)`);
+  if (VIDEO) for (const [id, v] of Object.entries(VOICE_OVER)) if (!flat(text[v.from[0]]).includes(v.from[1])) missing.push(`voice-over ${id}: "${v.from[1]}" in ${v.from[0]}`);
+  if (missing.length) die(`The site no longer says what the ${VIDEO ? "video" : "GIF"} claims:\n  ${missing.join("\n  ")}`);
   log("copy: every caption is on the live site");
   return text;
 }
@@ -150,14 +179,16 @@ const GPU = ["--enable-gpu", "--enable-unsafe-webgpu", "--ignore-gpu-blocklist",
 // the HUD's buttons, its hint line and the secrets' toasts; the name block stays
 const HIDE = ".hud .pills, .hud-bottom, .toast, .skip { visibility: hidden !important; } :focus, :focus-visible { outline: none !important; }";
 
-// A region of the room in CSS px ({ x, y, w } and, for a frame taller than W×H, h), filmed at 2× the GIF's size
-// (unless the page already has its own scale, dpr) and cut down to W wide; the time code sits in the 3 px above it
-function framing({ x, y, w, h = (w * H) / W }, dpr = (2 * W) / w) {
-  const out = { w: W, h: Math.round((W * h) / w / 2) * 2 };
+// A region of the room in CSS px ({ x, y, w } and, for a frame taller than W×H, h), filmed at 2× the size it is cut
+// down to (1.5× for the video; unless the page already has its own scale, dpr) and cut down to the stage's width (W, or
+// W×S for the video); the time code sits in the 3 px above it
+function framing({ x, y, w, h = (w * H) / W }, dpr = ((VIDEO ? 1.5 : 2) * W * S) / w) {
+  const fw = Math.round(W * S);
+  const out = { w: fw, h: Math.round((fw * h) / w / 2) * 2 };
   return { dpr, out, clip: { x, y: y - 3, width: w, height: h + 3 + 1 / dpr }, top: Math.round(3 * dpr) };
 }
 
-async function openRoom(pw, { dpr, hash = "", view = VIEW, take = 1 }) {
+async function openRoom(pw, { dpr, hash = "", view = VIEW, take = 1, voice = null }) {
   const profile = fs.mkdtempSync(path.join(os.tmpdir(), "room-gif-profile-"));
   profiles.add(profile);
   const ctx = await pw.chromium.launchPersistentContext(profile, {
@@ -172,7 +203,13 @@ async function openRoom(pw, { dpr, hash = "", view = VIEW, take = 1 }) {
   if (!process.listeners("exit").includes(sweep)) process.on("exit", sweep);
   // each take its own seed for Math.random, so a take struck by lightning isn't struck again at the same moment
   const seed = (0x5eed2026 + take * 7919) | 0;
-  await ctx.addInitScript({ content: `window.__roomgifSeed = ${seed};\n${fs.readFileSync(path.join(HERE, "warp.js"), "utf8")}` });
+  // the video's call: the PC's sound switched on, so GRIMBYTE speaks, through warp.js's stand-in and his real voice
+  let pre = "";
+  if (voice) {
+    await ctx.exposeBinding("__roomgifSay", (_, u) => voice.say(u));
+    pre = `window.__roomgifVoices = ${JSON.stringify(voice.list)};\ntry { localStorage.setItem("jg.sound.pc", "on"); } catch {}\n`;
+  }
+  await ctx.addInitScript({ content: `${pre}window.__roomgifSeed = ${seed};\n${fs.readFileSync(path.join(HERE, "warp.js"), "utf8")}` });
   const page = ctx.pages()[0] || (await ctx.newPage());
   const problems = [];
   let closing = false;
@@ -229,6 +266,90 @@ const sweep = () => {
     }
   }
 };
+
+// ------------------------------------------------------------------ GRIMBYTE's voice (the video)
+// say.swift, built once into WORK, renders an utterance the way Chrome on a Mac speaks it (content/browser/speech/
+// tts_mac.mm): through AVSpeechSynthesizer with the page's voice; a rate under 1 scales AVSpeech's default rate (0.5),
+// one over 1 its headroom up to 4, and the pitch is the pitch multiplier. Every rendering is kept in WORK/voice.
+let grim = null;
+function grimVoice() {
+  if (grim) return grim;
+  if (process.platform !== "darwin") die("the video's voice is the Mac's own (AVSpeechSynthesizer): make the video on a Mac");
+  needTools("swiftc");
+  const src = path.join(HERE, "say.swift");
+  const bin = path.join(WORK, "say");
+  if (!fs.existsSync(bin) || fs.statSync(bin).mtimeMs < fs.statSync(src).mtimeMs) {
+    log("voice: building say.swift");
+    fs.mkdirSync(WORK, { recursive: true });
+    execFileSync("swiftc", ["-O", "-o", bin, src], { stdio: "inherit" });
+  }
+  const list = JSON.parse(execFileSync(bin, ["--voices"], { encoding: "utf8" }));
+  const dir = path.join(WORK, "voice");
+  fs.mkdirSync(dir, { recursive: true });
+  const say = ({ text, voice, rate = 1, pitch = 1, volume = 1 }) => {
+    if (!voice) die(`voice: the page picked no voice for "${text}"`);
+    const r = rate < 1 ? rate * 0.5 : 0.5 + (Math.min(rate - 1, 3) / 3) * 0.5;
+    const key = createHash("sha1").update(JSON.stringify([text, voice, r, pitch, volume])).digest("hex").slice(0, 16);
+    const file = path.join(dir, `${key}.caf`);
+    const meta = path.join(dir, `${key}.json`);
+    if (!fs.existsSync(meta)) {
+      const m = JSON.parse(execFileSync(bin, [voice, String(r), String(pitch), String(volume), file, text], { encoding: "utf8" }));
+      const ms = 1000 * Number(execFileSync("ffprobe", ["-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", file], { encoding: "utf8" }));
+      fs.writeFileSync(meta, JSON.stringify({ text, file, ms, words: m.words }));
+    }
+    return JSON.parse(fs.readFileSync(meta, "utf8"));
+  };
+  return (grim = { list, say });
+}
+
+// How the page says GRIMBYTE's lines: his voice on this Mac (speech.js castVoices, given the system's voices) and the
+// sentences it speaks one after the other (agent-persona.js speakable, speech.js splitSpeech), in the live site's code
+async function grimPlan(page, lines) {
+  return page.evaluate(
+    async ({ voices, lines }) => {
+      const sp = await import("/assets/js/dos/speech.js");
+      const ag = await import("/assets/js/dos/agent-persona.js");
+      const c = sp.castVoices(voices.map((v) => ({ ...v, localService: true, default: false })))[ag.VOICE];
+      const voice = { voice: c.voice?.voiceURI || null, name: c.name, rate: c.rate, pitch: c.pitch, volume: c.volume };
+      return { voice, chunks: Object.fromEntries(Object.entries(lines).map(([id, t]) => [id, sp.splitSpeech(ag.speakable(t))])) };
+    },
+    { voices: grimVoice().list, lines },
+  );
+}
+
+// The voice-over, said and timed: per line, its sentences (as the page splits them) rendered in his voice, each with its
+// words as the captions show them and the moment each is said (s from the sentence's start)
+async function grimLines(pw) {
+  const browser = await pw.chromium.launch({ channel: "chromium", headless: true, args: ["--mute-audio"] });
+  let plan;
+  try {
+    const page = await browser.newPage();
+    await page.goto(SITE, { waitUntil: "load" });
+    plan = await grimPlan(page, Object.fromEntries(Object.entries(VOICE_OVER).map(([id, l]) => [id, l.text])));
+  } finally {
+    await browser.close();
+  }
+  if (plan.voice.name !== "Fred") log(`voice: GRIMBYTE speaks as ${plan.voice.name} on this Mac (the site prefers Fred)`);
+  const key = (w) => w.toLowerCase().replace(/[^a-z0-9]/g, "");
+  const out = {};
+  for (const [id, line] of Object.entries(VOICE_OVER)) {
+    const said = plan.chunks[id];
+    const shown = line.text.match(/[^.!?]+[.!?]+/g).map((s) => s.trim());
+    if (said.length !== shown.length) die(`voice: "${line.text}" is said in ${said.length} sentences but shown in ${shown.length}`);
+    out[id] = said.map((text, i) => {
+      const r = grimVoice().say({ text, ...plan.voice });
+      // each word of the sentence as said, from the voice's own word marks; the captions show the line's own words
+      const spans = [...text.matchAll(/\S+/g)].map((m) => [m.index, m.index + m[0].length]);
+      const words = shown[i].split(/\s+/);
+      if (words.length !== spans.length) die(`voice: "${text}" has ${spans.length} words, its caption "${shown[i]}" ${words.length}`);
+      const at = spans.map(([a, b]) => r.words.filter((w) => w.from >= a && w.from < b).reduce((m, w) => Math.min(m, w.t), Infinity));
+      for (let j = 0; j < at.length; j++) if (!Number.isFinite(at[j])) at[j] = j ? at[j - 1] + 0.12 : 0;
+      return { file: r.file, ms: r.ms, words: words.map((w, j) => ({ text: w, t: at[j], em: line.em?.[key(w)] || null })) };
+    });
+  }
+  log(`voice: ${plan.voice.name}, ${Object.values(out).flat().length} sentences`);
+  return out;
+}
 
 // the time code warp.js paints: 32 cells of 4 CSS px, white for 1, the virtual time in tenths of a millisecond
 function readTimecode(png, dpr) {
@@ -399,8 +520,8 @@ async function cartridge(page, title) {
 
 // ------------------------------------------------------------------ the scenes
 // the room scene's moments (ms of its own time): the lantern and the PC switched on, the hand over the cartridge, the
-// click; the camera's move into the TV is measured while it is filmed (marks.json)
-const ROOM = { lantern: 400, pc: 1100, hover: 2500, click: 3200, end: 10700 };
+// click; the camera's move into the TV is measured while it is filmed (marks.json). The video's come a little sooner.
+const ROOM = VIDEO ? { lantern: 250, pc: 700, hover: 1700, click: 2200, end: 9700 } : { lantern: 400, pc: 1100, hover: 2500, click: 3200, end: 10700 };
 
 const SCENES = {
   // The room as a visitor finds it, but with the lantern and the PC switched off for the opening; they come on, and the
@@ -417,7 +538,7 @@ const SCENES = {
     await page.mouse.move(...AWAY);
     await page.waitForTimeout(1800);
     const film = new Film(room, "room", region);
-    await film.roll(12);
+    await film.roll(VIDEO ? 16 : 12);
     // each switch is clicked and the hand leaves at once, so no tooltip stays in the picture
     await film.at(ROOM.lantern);
     await clickOn(page, ".hot-lantern");
@@ -453,24 +574,43 @@ const SCENES = {
   },
 
   // GRIMBYTE calls from the room's monitor while the room is idle (the call is started at once, under automation).
-  // Before it, the room as a first-time visitor sees it is kept at 2× for the still (poster.png).
+  // Before it, the room as a first-time visitor sees it is kept at 2× for the still (poster.png). For the video he
+  // says his line (CALL_VIDEO) as he does with the PC's sound on: a key is pressed first (the visitor's first gesture,
+  // which lets a page speak), and warp.js's stand-in times the line by his real voice; when he said it is kept
+  // (said.json) for the voice-over.
   async call(pw, { take }) {
     const region = { x: 800, y: 300, w: 800 };
-    const room = await openRoom(pw, { dpr: framing(region).dpr, take });
+    const voice = VIDEO ? grimVoice() : null;
+    const room = await openRoom(pw, { dpr: framing(region).dpr, take, voice });
     const { page } = room;
     await page.mouse.move(...AWAY);
     await page.waitForFunction(() => globalThis.__pcCalls?.why?.idle, null, { timeout: 30000, polling: 200 });
     await page.waitForTimeout(1500);
-    const shot = await page.screenshot({ type: "png" });
-    const top = Math.round(3 * room.dpr);
-    const fullW = VIEW.width * room.dpr;
-    execFileSync("ffmpeg", ["-loglevel", "error", "-y", "-f", "image2pipe", "-c:v", "png", "-i", "-", "-vf", `crop=${fullW}:${Math.round((fullW * H) / W)}:0:${top},scale=${2 * W}:${2 * H}:flags=lanczos`, path.join(WORK, "poster.png")], { input: shot });
+    if (VIDEO) {
+      await page.keyboard.press("Shift");
+      // his line rendered before he says it, so the voice is there the moment the page asks for it
+      const line = await page.evaluate((id) => import("/assets/js/pc-calls.js").then((m) => m.LINES.find((l) => l.id === id)), CALL_VIDEO);
+      const plan = await grimPlan(page, { call: line.say || line.text });
+      for (const text of plan.chunks.call) voice.say({ text, ...plan.voice });
+    } else {
+      const shot = await page.screenshot({ type: "png" });
+      const top = Math.round(3 * room.dpr);
+      const fullW = VIEW.width * room.dpr;
+      execFileSync("ffmpeg", ["-loglevel", "error", "-y", "-f", "image2pipe", "-c:v", "png", "-i", "-", "-vf", `crop=${fullW}:${Math.round((fullW * H) / W)}:0:${top},scale=${2 * W}:${2 * H}:flags=lanczos`, path.join(WORK, "poster.png")], { input: shot });
+    }
     const film = new Film(room, "call", region);
-    await film.roll(8);
+    await film.roll(VIDEO ? 12 : 8);
     await film.at(300);
-    await page.evaluate((id) => globalThis.__pcCalls.play(id), CALL);
-    await film.at(5800);
+    await page.evaluate((id) => globalThis.__pcCalls.play(id), VIDEO ? CALL_VIDEO : CALL);
+    await film.at(VIDEO ? 7500 : 5800);
     await film.cut();
+    if (VIDEO) {
+      const v = (ms) => (ms == null ? null : Math.round(ms - film.v0));
+      const said = (await page.evaluate(() => window.__roomgifSpeech || [])).map((s) => ({ text: s.text, file: s.file, ms: s.ms, t: v(s.t), end: v(s.end) }));
+      if (!said.length) die("call: GRIMBYTE never said his line (the PC's sound, the gesture or the voice failed)");
+      log(`call: GRIMBYTE said ${said.map((s) => `"${s.text}" at ${s.t} ms`).join(", ")}`);
+      fs.writeFileSync(path.join(film.dir, "said.json"), JSON.stringify(said, null, 1));
+    }
     await room.done(film);
   },
 
@@ -481,7 +621,7 @@ const SCENES = {
   // and AGENT.EXE runs). The whole glass is filmed; the cut frames each part of the run in it (marks.json).
   async agent(pw, { take, text }) {
     const view = { width: 1100, height: 619 };
-    const room = await openRoom(pw, { dpr: 4.5, hash: "#/pc/agent", view, take });
+    const room = await openRoom(pw, { dpr: VIDEO ? 6 : 4.5, hash: "#/pc/agent", view, take });
     const { page } = room;
     const prompt = (re, timeout = 120000) =>
       page.waitForFunction(
@@ -539,7 +679,7 @@ const SCENES = {
       new MutationObserver(() => requestAnimationFrame(look)).observe(log, { childList: true, subtree: true, characterData: true });
     }, region.y);
     const film = new Film(room, "agent", region);
-    await film.roll(5);
+    await film.roll(VIDEO ? 8 : 5);
     let t = 700;
     await page.evaluate(() => document.querySelector(".dos-in").focus());
     for (const ch of QUESTION) {
@@ -610,7 +750,13 @@ function bezier(x1, y1, x2, y2) {
     return f((lo + hi) / 2, y1, y2);
   };
 }
-const EASE = { out: bezier(0.16, 1, 0.3, 1), cam: bezier(0.65, 0.02, 0.25, 1), in: bezier(0.55, 0, 1, 0.45) };
+const EASE = {
+  out: bezier(0.16, 1, 0.3, 1),
+  cam: bezier(0.65, 0.02, 0.25, 1),
+  in: bezier(0.55, 0, 1, 0.45),
+  // overshoots and settles, for GRIMBYTE's words
+  back: (x) => (x <= 0 ? 0 : x >= 1 ? 1 : 1 + 2.70158 * (x - 1) ** 3 + 1.70158 * (x - 1) ** 2),
+};
 const span = (T, a, b) => Math.max(0, Math.min(1, (T - a) / (b - a)));
 
 function shot(scene, at, pieces, more = {}) {
@@ -657,25 +803,15 @@ function edit(agent, marks) {
   t.call = room.to;
   const call = shot("call", t.call, [[1400, 4300]]);
   shots.push(call);
-  // 4 · cut into the PC's glass: the question typed, the trace, the answer, held to be read; a short dissolve over
-  // each jump in the agent's time (over text on a still glass, so it stays cheap). The glass is filmed whole, taller
-  // than the GIF: the question and the trace are framed from its top, the answer (with its "answered in" line) where
-  // it stands once the glass is scrolled back to it
+  // 4 · cut into the PC's glass (agentShotOf), the answer held to be read
   t.agent = call.to;
   const hold = A.scrolled + 450;
-  const agentShot = shot("agent", t.agent, [
+  const agentShot = agentShotOf(agent, t.agent, [
     [250, A.asked + 600],
     [A.traced - 120, A.traced + 650],
     [A.scrolled + 50, hold],
   ]);
   agentShot.to += 4.1;
-  agentShot.look = () => ({ glass: 1 });
-  agentShot.dissolves = agentShot.map.slice(1).map((p) => p.T0);
-  const frameH = agent.frame?.h ?? H;
-  const block = (agent.at || []).filter(([ms]) => ms <= hold).at(-1);
-  // the answer's view starts just above its "answered in" line, so no part of the line before it shows
-  const answerY = block ? Math.round(Math.max(0, Math.min(frameH - H, block[1] - 6))) : 0;
-  agentShot.views = [0, 0, answerY];
   shots.push(agentShot);
   // 5 · cut to the call to action; then the words change back to the hook
   t.end = agentShot.to;
@@ -711,6 +847,105 @@ function edit(agent, marks) {
   return { shots, text, total, t, cuts };
 }
 
+// The PC's glass in three pieces (the question typed, the trace, the answer), with a short dissolve over each jump in
+// the agent's time (over text on a still glass, so it stays cheap). The glass is filmed whole, taller than the stage:
+// the question and the trace are framed from its top, the answer (with its "answered in" line) where it stands once
+// the glass is scrolled back to it, in the stage's px (its frames are W×S wide).
+function agentShotOf(agent, at, pieces) {
+  const s = shot("agent", at, pieces);
+  s.look = () => ({ glass: 1 });
+  s.dissolves = s.map.slice(1).map((p) => p.T0);
+  const f = W / (agent.frame?.w ?? W);
+  const frameH = (agent.frame?.h ?? H) * f;
+  const block = (agent.at || []).filter(([ms]) => ms <= pieces.at(-1)[1]).at(-1);
+  // the answer's view starts just above its "answered in" line, so no part of the line before it shows
+  const answerY = block ? Math.round(Math.max(0, Math.min(frameH - H, block[1] * f - 6))) : 0;
+  s.views = [0, 0, answerY];
+  return s;
+}
+
+// The video's cut (about 22 s, short enough to be watched to the end in a feed): the same scenes, timed to GRIMBYTE's
+// voice-over (vo, from grimLines()) and to the line the room makes him say on the monitor (said, from the call's
+// said.json). Jeffrey's own words stay where he says something about himself (the hook, the room, the career, the call
+// to action); where GRIMBYTE talks off screen, his captions; on the monitor, his own bubble. No loop: it ends on the
+// call to action.
+function editVideo(agent, marks, said, vo) {
+  const A = { asked: agent.asked, traced: agent.traced, scrolled: agent.scrolled };
+  const t = {};
+  const shots = [];
+  const voice = []; // what is heard: { file, at, len } in s
+  const grim = []; // his captions, one per sentence
+  const subs = []; // the lines, for the .srt
+  const soft = { blur: 14, bright: 0.45, sat: 0.9, scale: 1.08 };
+  const boot = marks.tv;
+  // a line of the voice-over from `at`: its sentences one after the other, as the page speaks them; returns its end
+  const say = (id, at) => {
+    const parts = vo[id];
+    const from = at;
+    parts.forEach((p, i) => {
+      const len = p.ms / 1000;
+      voice.push({ file: p.file, at, len });
+      grim.push({ at, end: at + len, first: i === 0, last: i === parts.length - 1, words: p.words.map((w) => ({ ...w, t: at + w.t })) });
+      at += len + (i < parts.length - 1 ? 0.25 : 0);
+    });
+    subs.push({ at: from, end: at, text: VOICE_OVER[id].text });
+    return at;
+  };
+  // 1 · the hook, while GRIMBYTE greets whoever is watching
+  let at = say("hello", 0.25);
+  at = say("visitor", at + 0.2);
+  t.room = at + 0.1;
+  shots.push(shot("room", 0, [[0, 0]], { to: t.room, look: () => soft }));
+  // 2 · the room comes alive, the cartridge goes in, the TV boots (at twice the speed) into the career map
+  const room = shot("room", t.room, [
+    [0, marks.seated - 25],
+    [boot - 150, boot + 2100, 2],
+    [boot + 2100, boot + 3000],
+  ]);
+  shots.push(room);
+  // 3 · GRIMBYTE on the monitor, saying his line where the room makes him say it; his bubble shows it
+  t.call = room.to;
+  const s0 = said[0].t;
+  const s1 = Math.max(...said.map((s) => s.end ?? s.t + s.ms));
+  const call = shot("call", t.call, [[s0 - 350, s1 + 250]]);
+  shots.push(call);
+  for (const s of said) voice.push({ file: s.file, at: t.call + (s.t - (s0 - 350)) / 1000, len: ((s.end ?? s.t + s.ms) - s.t) / 1000 });
+  subs.push({ at: t.call + 0.35, end: t.call + (s1 - s0 + 350) / 1000, text: said.map((s) => s.text).join(" ") });
+  // 4 · into the PC's glass: the question typed, the trace, the answer, while he explains what the page is; the answer
+  // then stands on its own for a moment
+  t.agent = call.to;
+  at = say("web", t.agent + 0.15);
+  const agentShot = agentShotOf(agent, t.agent, [
+    [800, A.asked + 450],
+    [A.traced - 120, A.traced + 650],
+    [A.scrolled + 50, A.scrolled + 450],
+  ]);
+  agentShot.to = Math.max(agentShot.to + 0.8, at + 0.7);
+  shots.push(agentShot);
+  // 5 · the call to action, and his dare
+  t.end = agentShot.to;
+  at = say("dare", t.end + 0.45);
+  const endShot = shot("room", t.end, [[0, 0]], { to: at + 0.8, look: () => soft });
+  shots.push(endShot);
+  const total = endShot.to;
+
+  const R = t.room;
+  const C = room.map[1].T0; // the cut to the TV
+  const text = [
+    ["hook", null, R],
+    ["scrim", R + 0.3, C],
+    ["cap-room", R + 0.35, C],
+    ["scrim", C + 0.3, t.call],
+    ["cap-cart2", C + 0.35, t.call],
+    ["end-kick", t.end + 0.2, null],
+    ["end-main", t.end + 0.3, null],
+    ["end-pill", t.end + 0.5, null],
+    ["chip", R + 0.35, t.agent],
+  ];
+  const cuts = [...shots.map((x) => x.to), C];
+  return { shots, text, total, t, cuts, voice, grim, subs };
+}
+
 // where every layer and every line of text is at T
 function frameAt(E, T) {
   const layers = [];
@@ -742,10 +977,57 @@ function frameAt(E, T) {
   // the pill's glow breathes once, the way the room's Share pill nudges
   const pill = E.t.end + 1.35;
   els.glow = { o: Math.sin(Math.PI * span(T, pill, pill + 0.9)) * (els["end-pill"]?.o ?? 0), y: 0 };
-  return { layers, els };
+  return { layers, els, grim: E.grim ? grimAt(E.grim, T) : null };
 }
 
-const FONTS = ["m-plus-rounded-1c-500-latin.woff2", "m-plus-rounded-1c-800-latin.woff2"];
+// GRIMBYTE's caption at T: the sentence he is saying, on a plate like his terminal's glass, from just before he starts
+// it until the next sentence of his line (or a little after the line ends). The plate springs up with a line's first
+// sentence and glitches away after its last; each word pops up as he says it, and a cursor blinks behind him.
+function grimAt(list, T) {
+  for (const [i, g] of list.entries()) {
+    const next = list[i + 1];
+    const from = g.at - 0.08;
+    const to = g.last ? Math.min(g.end + 0.55, next ? next.at - 0.1 : Infinity) : next.at - 0.02;
+    if (T < from || T >= to) continue;
+    const up = g.first ? EASE.back(span(T, from, from + 0.24)) : 1;
+    const away = g.last ? span(T, to - 0.16, to) : 0;
+    return {
+      key: i,
+      words: g.words.map((w) => [w.text, w.em]),
+      plate: { o: (g.first ? Math.min(1, span(T, from, from + 0.08)) : 1) * (1 - away), s: 0.82 + 0.18 * up, y: (1 - up) * 18, x: away ? Math.sin(T * 211) * 10 * away : 0, skew: away * 8 },
+      w: g.words.map((w, j) => grimWord(w, T, i * 31 + j)),
+      cursor: Math.floor((T - from) * 3.2) % 2 === 0,
+    };
+  }
+  return null;
+}
+
+// One of his words at T: it pops up as he says it, overshooting from a tilt, with a flash of a CRT's colour fringes.
+// Words he leans on do more: "big" ones swell, "hot" ones glow neon, "shake" ones tremble, "wobble" ones rock like a
+// question, and a "thud" drops in heavy and squashes, the way he says "Fine."
+function grimWord(w, T, n) {
+  const d = T - w.t;
+  if (d < 0) return null;
+  const r = Math.abs(Math.sin(n * 12.9898) * 43758.5453) % 1;
+  const p = span(d, 0, 0.26);
+  const st = { o: Math.min(1, d / 0.05), s: 0.35 + 0.65 * EASE.back(p), sx: 1, sy: 1, r: (1 - EASE.out(p)) * (r - 0.5) * 24, x: 0, y: (1 - EASE.out(p)) * 14, fringe: d < 0.09 };
+  const k = Math.min(1, d / 0.2);
+  if (w.em === "big") st.s *= 1 + 0.06 * Math.sin(Math.PI * span(d, 0.06, 0.4));
+  if (w.em === "shake") {
+    st.x = Math.sin(T * 71 + n) * 2.4 * k;
+    st.y += Math.cos(T * 53 + n) * 1.8 * k;
+    st.r += Math.sin(T * 37 + n) * 3.5 * k;
+  }
+  if (w.em === "wobble") st.r += Math.sin(d * 15) * 12 * Math.exp(-d * 2.4);
+  if (w.em === "thud") {
+    const fall = span(d, 0, 0.18);
+    const squash = Math.sin(Math.PI * span(d, 0.18, 0.42));
+    Object.assign(st, { o: 1, s: 1, r: 0, y: -48 * (1 - EASE.in(fall)), sx: 1 + 0.16 * squash, sy: 1 - 0.24 * squash, fringe: false });
+  }
+  return st;
+}
+
+const FONTS = ["m-plus-rounded-1c-500-latin.woff2", "m-plus-rounded-1c-800-latin.woff2", "dotgothic16-400-latin.woff2"];
 
 const ARROW = `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4.5 12h14M13 6.5l5.5 5.5-5.5 5.5"/></svg>`;
 // sizes for GitHub's phone layout, which shows the GIF about 325 px wide (0.39×): no line under 34 px (13 px there)
@@ -789,6 +1071,23 @@ const STAGE_CSS = `
   #glow i { display: block; border-radius: 999px; box-shadow: 0 0 16px 4px rgb(252 79 111 / 0.8), 0 0 44px 14px rgb(252 79 111 / 0.35); }
   #chip { top: 16px; right: 18px; padding: 9px 16px 10px; border-radius: 999px; border: 1.5px solid rgb(255 244 224 / 0.82);
     background: rgb(11 16 38 / 0.5); font-weight: 800; font-size: 20px; letter-spacing: 0.05em; color: var(--paper); }
+  /* GRIMBYTE's captions (the video): his terminal's font and colours (site.css --pixel, --dos-*) on a plate like its
+     glass, with its prompt; sized to its finished sentence when the sentence starts, so words fill it without moving */
+  @font-face { font-family: "DotGothic16"; src: url("/fonts/${FONTS[2]}") format("woff2"); font-weight: 400; }
+  #grim { position: absolute; left: 0; right: 0; bottom: 20px; margin: 0 auto; width: fit-content; max-width: 760px; box-sizing: border-box; padding: 10px 22px 14px;
+    border-radius: 12px; border: 2px solid rgb(133 172 182 / 0.6); opacity: 0; transform-origin: 50% 100%;
+    background: repeating-linear-gradient(to bottom, rgb(255 255 255 / 0.035) 0 1px, transparent 1px 3px), rgb(19 32 42 / 0.97);
+    box-shadow: 0 12px 32px rgb(0 0 0 / 0.55), 0 0 28px rgb(255 192 98 / 0.16), inset 0 0 22px rgb(0 0 0 / 0.55);
+    font-family: "DotGothic16", monospace; color: #ffc062; text-align: left; -webkit-font-smoothing: antialiased; }
+  #grim .who { display: block; margin: 0 0 4px; font-size: 19px; letter-spacing: 0.1em; color: #85acb6; }
+  #grim .line { display: block; font-size: 36px; line-height: 1.24; }
+  #grim .w { display: inline-block; white-space: pre; transform-origin: 50% 78%; text-shadow: 0 0 12px rgb(255 192 98 / 0.45); }
+  #grim .w.big { font-size: 1.2em; color: #ffe2a8; text-shadow: 0 0 16px rgb(255 226 168 / 0.6); }
+  #grim .w.hot, #grim .w.shake { color: var(--neon); text-shadow: 0 0 14px rgb(252 79 111 / 0.75); }
+  #grim .w.thud { color: #eab06a; }
+  #grim .w.fringe { color: var(--paper); text-shadow: -3px 0 rgb(252 79 111 / 0.95), 3px 0 rgb(79 214 252 / 0.95), 0 0 12px rgb(255 192 98 / 0.6); }
+  #grim .cur { display: inline-block; width: 0.5em; height: 0.92em; margin-left: 0.12em; vertical-align: -0.1em; background: #ffc062;
+    box-shadow: 0 0 10px rgb(255 192 98 / 0.65); }
 `;
 
 function stageHtml() {
@@ -809,14 +1108,14 @@ function stageHtml() {
   <p class="t shadow" id="end-main">${end.main}</p>
   <div class="t" id="glow"><i></i></div>
   <div class="t" id="end-pill"><span class="pill">${end.url}${ARROW}</span></div>
-  <p class="t" id="chip">${end.url}</p>
+  <p class="t" id="chip">${end.url}</p>${VIDEO ? `\n  <div id="grim"><span class="who">GRIMBYTE&gt;</span><span class="line"></span></div>` : ""}
 </div></body></html>`;
 }
 
-// the room's frames, the stage and the fonts, all from one made-up origin
+// the room's frames, the stage and the fonts, all from one made-up origin; for the video drawn S× as large
 async function stagePage(pw, fonts) {
   const browser = await pw.chromium.launch({ channel: "chromium", headless: true, args: GPU });
-  const page = await browser.newPage({ viewport: { width: W, height: H }, deviceScaleFactor: 1 });
+  const page = await browser.newPage({ viewport: { width: W, height: H }, deviceScaleFactor: S });
   await page.route("https://stage.invalid/**", (route) => {
     const p = decodeURIComponent(new URL(route.request().url()).pathname);
     if (p === "/") return route.fulfill({ contentType: "text/html; charset=utf-8", body: stageHtml() });
@@ -826,13 +1125,14 @@ async function stagePage(pw, fonts) {
   });
   await page.goto("https://stage.invalid/");
   await page.evaluate(async () => {
+    await document.fonts.load('36px "DotGothic16"');
     await document.fonts.ready;
     // the glow sits exactly under the pill
     const r = document.querySelector("#end-pill .pill").getBoundingClientRect();
     Object.assign(document.querySelector("#glow i").style, { width: `${r.width}px`, height: `${r.height}px` });
   });
   const loaded = await page.evaluate(() => [...document.fonts].filter((f) => f.status === "loaded").length);
-  if (loaded < 2) die("the site's fonts did not load into the stage");
+  if (loaded < FONTS.length) die("the site's fonts did not load into the stage");
   return { browser, page };
 }
 
@@ -868,13 +1168,19 @@ async function compose(pw, text) {
   // the answer on film is checked again against the résumé as it is now
   verifyAnswer(agent, text);
   const marks = JSON.parse(fs.readFileSync(path.join(WORK, "room", "marks.json"), "utf8"));
-  const E = edit(agent, marks);
+  const E = VIDEO ? editVideo(agent, marks, JSON.parse(fs.readFileSync(path.join(WORK, "call", "said.json"), "utf8")), await grimLines(pw)) : edit(agent, marks);
   const fonts = await fetchFonts();
   const { browser, page } = await stagePage(pw, fonts);
   const cdp = await page.context().newCDPSession(page);
+  // the GIF's frames go to WORK/out; the video's into a lossless master (FFV1), which encode cuts to 1920×1080
+  let ff = null;
   const out = path.join(WORK, "out");
-  fs.rmSync(out, { recursive: true, force: true });
-  fs.mkdirSync(out, { recursive: true });
+  if (VIDEO) {
+    ff = spawn("ffmpeg", ["-loglevel", "error", "-y", "-f", "image2pipe", "-framerate", String(FPS), "-c:v", "png", "-i", "-", "-c:v", "ffv1", "-level", "3", "-g", "1", "-slices", "16", "-pix_fmt", "bgr0", path.join(WORK, "master.mkv")], { stdio: ["pipe", "inherit", "inherit"] });
+  } else {
+    fs.rmSync(out, { recursive: true, force: true });
+    fs.mkdirSync(out, { recursive: true });
+  }
   const n = Math.round(E.total * FPS);
   const src = (scene, ms) => `/f/${scene}/${String(frameIndex(times[scene], ms)).padStart(5, "0")}.png`;
   for (let i = 0; i < n; i++) {
@@ -883,8 +1189,9 @@ async function compose(pw, text) {
     const state = {
       layers: f.layers.map((l) => ({ ...l, src: src(l.scene, l.ms), prevSrc: l.prev ? src(l.scene, l.prev.ms) : null, prevY: l.prev?.y ?? 0, prevO: l.prev ? 1 - EASE.cam(l.prev.k) : 0 })),
       els: f.els,
+      grim: f.grim,
     };
-    await page.evaluate(async ({ layers, els }) => {
+    await page.evaluate(async ({ layers, els, grim }) => {
       const L = [...document.querySelectorAll(".layer")];
       const waits = [];
       L.forEach((el, i) => {
@@ -918,12 +1225,57 @@ async function compose(pw, text) {
         el.style.opacity = s ? s.o : 0;
         el.style.transform = s && s.y ? `translateY(${s.y}px)` : "none";
       }
+      // GRIMBYTE's caption: a new sentence is laid out whole first and the plate keeps that size, then each word shows
+      // as he says it, with the cursor behind the last
+      const g = document.getElementById("grim");
+      if (g && !grim) g.style.opacity = 0;
+      if (g && grim) {
+        const line = g.querySelector(".line");
+        if (g.dataset.key !== String(grim.key)) {
+          g.dataset.key = grim.key;
+          Object.assign(g.style, { width: "", height: "", transform: "none" });
+          line.textContent = "";
+          grim.words.forEach(([word, em], j) => {
+            if (j) line.append(" ");
+            const s = document.createElement("span");
+            s.className = em ? `w ${em}` : "w";
+            s.textContent = word;
+            line.append(s);
+          });
+          const cur = document.createElement("span");
+          cur.className = "cur";
+          line.append(cur);
+          Object.assign(g.style, { width: `${g.offsetWidth + 1}px`, height: `${g.offsetHeight}px` });
+        }
+        const spans = line.querySelectorAll(".w");
+        grim.w.forEach((st, j) => {
+          const s = spans[j];
+          s.style.display = st ? "" : "none";
+          if (!st) return;
+          s.style.opacity = st.o;
+          s.style.transform = `translate(${st.x}px, ${st.y}px) rotate(${st.r}deg) scale(${st.s * st.sx}, ${st.s * st.sy})`;
+          s.classList.toggle("fringe", st.fringe);
+        });
+        line.querySelector(".cur").style.opacity = grim.cursor ? 1 : 0;
+        const p = grim.plate;
+        g.style.opacity = p.o;
+        g.style.transform = `translate(${p.x}px, ${p.y}px) skewX(${p.skew}deg) scale(${p.s})`;
+      }
       await Promise.all(waits);
     }, state);
-    const { data } = await cdp.send("Page.captureScreenshot", { format: "png" });
-    fs.writeFileSync(path.join(out, `${String(i).padStart(5, "0")}.png`), Buffer.from(data, "base64"));
+    // (a DevTools screenshot comes back at CSS px unless its clip's scale is the page's)
+    const { data } = await cdp.send("Page.captureScreenshot", { format: "png", ...(VIDEO ? { clip: { x: 0, y: 0, width: W, height: H, scale: S }, optimizeForSpeed: true } : {}) });
+    const png = Buffer.from(data, "base64");
+    if (ff) {
+      if (!ff.stdin.write(png)) await once(ff.stdin, "drain");
+    } else fs.writeFileSync(path.join(out, `${String(i).padStart(5, "0")}.png`), png);
   }
-  await poster(page, cdp);
+  if (ff) {
+    ff.stdin.end();
+    const [code] = await once(ff, "close");
+    if (code !== 0) die("ffmpeg failed on the video's master");
+    voiceTrack(E);
+  } else await poster(page, cdp);
   await browser.close();
   log(`compose: ${n} frames at ${FPS} fps (${E.total.toFixed(2)} s)`);
 }
@@ -975,9 +1327,64 @@ function encode() {
 // traces on the dark cards)
 const QUALITY = { q: 80, motion: 100, lossy: 60 };
 
+// The video's sound: GRIMBYTE's voice alone, every sentence where the cut puts it (48 kHz, WORK/voice.wav), and his
+// lines with their times as captions for LinkedIn (.srt beside the video)
+function voiceTrack(E) {
+  const SR = 48000;
+  const n = Math.round(E.total * SR);
+  const mix = new Float32Array(n);
+  for (const v of E.voice) {
+    const raw = execFileSync("ffmpeg", ["-v", "error", "-i", v.file, "-f", "f32le", "-ac", "1", "-ar", String(SR), "-"], { maxBuffer: 1 << 28 });
+    const s = new Float32Array(raw.buffer.slice(raw.byteOffset, raw.byteOffset + raw.length));
+    const at = Math.round(v.at * SR);
+    const len = Math.min(s.length, Math.round(v.len * SR), n - at);
+    // a sentence cut short (the call ended over it) fades out in 15 ms instead of clicking
+    const fade = len < s.length ? Math.round(0.015 * SR) : 0;
+    for (let i = 0; i < len; i++) mix[at + i] += s[i] * Math.min(1, (len - i) / (fade || 1));
+  }
+  execFileSync("ffmpeg", ["-v", "error", "-y", "-f", "f32le", "-ar", String(SR), "-ac", "1", "-i", "-", "-c:a", "pcm_f32le", path.join(WORK, "voice.wav")], { input: Buffer.from(mix.buffer) });
+  const ts = (s) => {
+    const ms = Math.round(s * 1000);
+    const p = (v, l = 2) => String(v).padStart(l, "0");
+    return `${p(Math.floor(ms / 3600000))}:${p(Math.floor(ms / 60000) % 60)}:${p(Math.floor(ms / 1000) % 60)},${p(ms % 1000, 3)}`;
+  };
+  fs.writeFileSync(MOVIE.replace(/\.mp4$/, ".srt"), E.subs.map((s, i) => `${i + 1}\n${ts(s.at)} --> ${ts(s.end)}\nGRIMBYTE: ${s.text}\n`).join("\n"));
+}
+
+// The video for LinkedIn: the master cut to 1920×1080, H.264 (High, 4:2:0, BT.709) at 60 fps, and the voice in AAC on
+// both channels, brought to -14 LUFS (measured on the stereo it will be, then set in one go) with its peaks under
+// -1 dBTP; no metadata
+function encodeVideo() {
+  const master = path.join(WORK, "master.mkv");
+  const voice = path.join(WORK, "voice.wav");
+  if (!fs.existsSync(master) || !fs.existsSync(voice)) die("nothing to encode: compose first");
+  const LOUD = "I=-14:TP=-1:LRA=11";
+  const STEREO = "pan=stereo|c0=c0|c1=c0";
+  const probe = spawnSync("ffmpeg", ["-hide_banner", "-i", voice, "-af", `${STEREO},loudnorm=${LOUD}:print_format=json`, "-f", "null", "-"], { encoding: "utf8" });
+  const at = probe.stderr.lastIndexOf("{");
+  const m = JSON.parse(probe.stderr.slice(at, probe.stderr.indexOf("}", at) + 1));
+  const norm = `loudnorm=${LOUD}:measured_I=${m.input_i}:measured_TP=${m.input_tp}:measured_LRA=${m.input_lra}:measured_thresh=${m.input_thresh}:offset=${m.target_offset}:linear=true`;
+  const fw = Math.round(W * S);
+  const video = `[0:v]crop=1920:1080:${(fw - 1920) / 2}:0,scale=out_color_matrix=bt709:out_range=tv:flags=lanczos+accurate_rnd+full_chroma_int,format=yuv420p,setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv[v]`;
+  const audio = `[1:a]${STEREO},${norm},aresample=48000[a]`;
+  execFileSync(
+    "ffmpeg",
+    [
+      ...["-loglevel", "error", "-y", "-i", master, "-i", voice, "-filter_complex", `${video};${audio}`, "-map", "[v]", "-map", "[a]"],
+      ...["-c:v", "libx264", "-preset", "slow", "-crf", "16", "-profile:v", "high", "-level:v", "4.2", "-x264-params", "aq-mode=3", "-maxrate", "24M", "-bufsize", "48M", "-g", "120"],
+      ...["-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709", "-color_range", "tv"],
+      ...["-c:a", "aac", "-b:a", "192k", "-shortest", "-movflags", "+faststart"],
+      ...["-map_metadata", "-1", "-map_chapters", "-1", "-fflags", "+bitexact", "-flags:v", "+bitexact", "-flags:a", "+bitexact", MOVIE],
+    ],
+    { stdio: "inherit" },
+  );
+  const mb = (fs.statSync(MOVIE).size / 1e6).toFixed(1);
+  log(`encode: ${MOVIE} (${mb} MB, voice at ${m.input_i} LUFS brought to -14), captions in ${path.basename(MOVIE, ".mp4")}.srt`);
+}
+
 // ------------------------------------------------------------------ main
 const pw = STEPS.has("film") || STEPS.has("compose") ? playwright() : null;
-needTools("ffmpeg", "gifski", "exiftool");
+needTools(...(VIDEO ? ["ffmpeg", "ffprobe"] : ["ffmpeg", "gifski", "exiftool"]));
 fs.mkdirSync(WORK, { recursive: true });
 const text = await check();
 if (STEPS.has("film")) {
@@ -996,4 +1403,4 @@ if (STEPS.has("film")) {
   }
 }
 if (STEPS.has("compose")) await compose(pw, text);
-if (STEPS.has("encode")) encode();
+if (STEPS.has("encode")) (VIDEO ? encodeVideo : encode)();

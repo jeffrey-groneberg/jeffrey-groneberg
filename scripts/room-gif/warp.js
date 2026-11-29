@@ -7,7 +7,11 @@
 //   machine longer to draw is never a dropped frame in the GIF.
 // - A fixed seed for Math.random (one per take), so the street, the rain and the room's own choices repeat from run to
 //   run.
-// - A silent speechSynthesis (the room itself starts with both sound switches off under automation).
+// - A silent speechSynthesis (the room itself starts with both sound switches off under automation). For the video's
+//   call (window.__roomgifVoices, set by make.mjs) a stand-in instead that speaks with GRIMBYTE's real voice: it offers
+//   the system's voices, hands each utterance to window.__roomgifSay, which renders it (say.swift) and gives its length,
+//   fires the page's start and end events on the virtual clock as a real voice would, and notes when each was said
+//   (window.__roomgifSpeech).
 // - A time code: a strip of 32 cells, 2 px high, that carries the virtual time of the frame it is painted in. make.mjs
 //   reads it back from every screenshot to put the frame at its exact moment, and crops it away.
 // - A count of lightning flashes while a scene is filmed, so make.mjs can film a struck scene again.
@@ -94,8 +98,82 @@
     addEventListener() {},
     removeEventListener() {},
   };
+  const list = window.__roomgifVoices;
+  let synth = quiet;
+  if (Array.isArray(list)) {
+    const voices = list.map((v) => Object.freeze({ name: v.name, lang: v.lang, voiceURI: v.voiceURI, localService: true, default: false }));
+    const said = (window.__roomgifSpeech = []);
+    const queue = [];
+    let cur = null;
+    const fire = (u, type, more = {}) => {
+      const e = Object.assign(new Event(type), { utterance: u, charIndex: 0, elapsedTime: 0, ...more });
+      try {
+        u[`on${type}`]?.call(u, e);
+      } catch (err) {
+        reportError(err);
+      }
+      u.dispatchEvent(e);
+    };
+    const next = () => {
+      if (cur || !queue.length) return;
+      const u = (cur = queue.shift());
+      const entry = { text: String(u.text), voice: u.voice?.voiceURI || null, rate: +u.rate, pitch: +u.pitch, volume: +u.volume };
+      u.__entry = entry;
+      const quietOne = !entry.text.trim() || !(entry.volume > 0);
+      Promise.resolve(quietOne ? { ms: 0 } : window.__roomgifSay(entry)).then((r) => {
+        if (cur !== u) return;
+        entry.t = performance.now();
+        if (!quietOne) {
+          Object.assign(entry, { file: r.file, ms: r.ms });
+          said.push(entry);
+        }
+        fire(u, "start");
+        u.__timer = setTimeout(() => {
+          entry.end = performance.now();
+          cur = null;
+          fire(u, "end", { elapsedTime: r.ms });
+          next();
+        }, r.ms);
+      });
+    };
+    class Utterance extends EventTarget {
+      constructor(text = "") {
+        super();
+        Object.assign(this, { text, voice: null, lang: "", rate: 1, pitch: 1, volume: 1, onstart: null, onend: null, onerror: null, onboundary: null, onpause: null, onresume: null, onmark: null });
+      }
+    }
+    synth = {
+      getVoices: () => voices.slice(),
+      speak(u) {
+        queue.push(u);
+        next();
+      },
+      cancel() {
+        queue.length = 0;
+        const u = cur;
+        if (!u) return;
+        cur = null;
+        clearTimeout(u.__timer);
+        if (u.__entry.t != null) u.__entry.end = performance.now();
+        fire(u, "error", { error: "interrupted" });
+      },
+      pause() {},
+      resume() {},
+      get speaking() {
+        return !!cur;
+      },
+      get pending() {
+        return queue.length > 0;
+      },
+      paused: false,
+      onvoiceschanged: null,
+      addEventListener() {},
+      removeEventListener() {},
+    };
+    window.SpeechSynthesisUtterance = Utterance;
+  }
   try {
-    Object.defineProperty(window, "speechSynthesis", { value: quiet, configurable: true });
+    Object.defineProperty(window, "speechSynthesis", { value: synth, configurable: true });
   } catch {
     /* kept */
   }
