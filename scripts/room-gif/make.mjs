@@ -128,17 +128,19 @@ const VOICE_OVER = {
   dare: { text: "Click the monitor. I dare you.", from: ["pc-calls.js", 'text: "Click the monitor. I dare you."'], em: { monitor: "hot", dare: "shake" } },
 };
 const CALL_VIDEO = "1994";
-// The videos' music: "New Gods" by HoliznaCC0 (Waves Of Nostalgia 2), an instrumental synthwave track its artist
-// dedicated to the public domain (CC0 1.0; check() makes sure its page still says so). Its intro is a soft pulsing
-// pad, and its beat comes in at 4.000 s, on a downbeat, at 120 bpm: GRIMBYTE greets the viewer over the intro, the beat
-// lands on the cut to the room, and the cuts after it fall on its beats.
+// The videos' music: "Internal Panic" by HoliznaCC0 (Waves Of Nostalgia 2), a synthwave track its artist dedicated to
+// the public domain (CC0 1.0; check() makes sure its page still says so). It has no voice in it, which its tags alone
+// do not promise (a vocal separation, Demucs' vocals stem, stays more than 50 dB under the whole track): nothing sings
+// or speaks under GRIMBYTE. Its intro is a synth part without drums, and its beat comes in at 13.395 s at 130 bpm:
+// GRIMBYTE greets the viewer over the intro, the beat lands on the cut to the room, and the cuts after it fall on its
+// beats. Another track needs the same: no voice, an intro of 3.4 s or more, and its beatIn and bpm measured.
 const MUSIC = {
-  title: "New Gods",
+  title: "Internal Panic",
   artist: "HoliznaCC0",
-  page: "https://freemusicarchive.org/music/holiznacc0/waves-of-nostalgia-2/new-gods/",
-  file: "https://files.freemusicarchive.org/storage-freemusicarchive-org/tracks/4s9gpMh7oy2wb9SytLpROJRogHKexUJXGqSVWgdT.mp3",
-  beatIn: 4.0,
-  bpm: 120,
+  page: "https://freemusicarchive.org/music/holiznacc0/waves-of-nostalgia-2/internal-panic/",
+  file: "https://files.freemusicarchive.org/storage-freemusicarchive-org/tracks/ZTtyXbRz8GUl5tII9VGHbsf0E4YhCl6MHPTeMoqx.mp3",
+  beatIn: 13.395,
+  bpm: 130,
 };
 
 const PAGES = {
@@ -943,10 +945,10 @@ function editVideo(agent, marks, said, vo) {
   shots.push(shot("room", 0, [[0, 0]], { to: t.room, look: () => soft }));
   // 2 · the room comes alive, the cartridge goes in, the TV boots (at twice the speed) into the career map. The
   // cartridge clicks in on a beat: the room's first moments are trimmed for it (up to 0.2 s), or else played a little
-  // slower (at most 0.3 s longer); the map stays until the next beat.
+  // faster or slower, to the nearest beat; the map stays until the next beat.
   const seat = (marks.seated - 25) / 1000;
   const over = seat % beat;
-  const [trim, pace] = over < 0.2 ? [over, 1] : [0, seat / (seat - over + beat)];
+  const [trim, pace] = over < 0.2 ? [over, 1] : [0, seat / (Math.round(seat / beat) * beat)];
   const room = shot("room", t.room, [
     [trim * 1000, marks.seated - 25, pace],
     [boot - 150, boot + 2100, 2],
@@ -1481,14 +1483,15 @@ async function soundTrack(E) {
     for (let i = 0; i < len; i++) voice[at + i] += s[i] * Math.min(1, (len - i) / (fade || 1));
   }
   // the song, kept in WORK once fetched; its beat must still come in where the cut expects it
-  const song = path.join(WORK, "music.mp3");
+  const song = path.join(WORK, path.basename(new URL(MUSIC.file).pathname));
   if (!fs.existsSync(song)) {
     const r = await fetch(MUSIC.file);
     if (!r.ok) die(`the music (${MUSIC.file}): HTTP ${r.status}`);
     fs.writeFileSync(song, Buffer.from(await r.arrayBuffer()));
   }
-  const entry = lowEndEntry(decode(song, 1, ["-t", String(MUSIC.beatIn + 4)]), SR);
-  if (entry == null || Math.abs(entry - MUSIC.beatIn) > 0.02) die(`the music's beat comes in at ${entry} s, not at ${MUSIC.beatIn} s: has the file changed?`);
+  const near = Math.max(0, MUSIC.beatIn - 3);
+  const entry = near + (lowEndEntry(decode(song, 1, ["-ss", String(near), "-t", "7"]), SR) ?? NaN);
+  if (!(Math.abs(entry - MUSIC.beatIn) <= 0.02)) die(`the music's beat does not come in at ${MUSIC.beatIn} s (${Number.isNaN(entry) ? "not near it at all" : `but at ${entry.toFixed(3)} s`}): has the file changed?`);
   // from where its beat lands on the cut to the room (with silence first, if the hook is longer than its intro)
   const from = MUSIC.beatIn - E.t.room;
   const lr = decode(song, 2, ["-ss", String(Math.max(0, from)), "-t", String(E.total + 1)]);
