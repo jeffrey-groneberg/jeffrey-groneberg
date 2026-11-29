@@ -9,7 +9,7 @@
 //   run.
 // - A silent speechSynthesis (the room itself starts with both sound switches off under automation). For the video's
 //   call (window.__roomgifVoices, set by make.mjs) a stand-in instead that speaks with GRIMBYTE's real voice: it offers
-//   the system's voices, hands each utterance to window.__roomgifSay, which renders it (say.swift) and gives its length,
+//   the system's voices, hands each utterance to window.__roomgifSay, which renders it (voice.py) and gives its length,
 //   fires the page's start and end events on the virtual clock as a real voice would, and notes when each was said
 //   (window.__roomgifSpeech).
 // - A time code: a strip of 32 cells, 2 px high, that carries the virtual time of the frame it is painted in. make.mjs

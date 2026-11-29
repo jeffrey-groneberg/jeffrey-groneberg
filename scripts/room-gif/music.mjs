@@ -127,6 +127,48 @@ export function mix({ voice, music, sr, speech, under = 4, margin = 15, intro = 
   return out;
 }
 
+// His voice with its peaks held at `crest` dB over his level while he talks (the RMS of its 10 ms blocks within 40 dB of
+// the loudest), the rest of it as it is: a look-ahead limiter (2 ms ahead, so a peak is already down when it comes; back
+// up in 60 ms). A robot's sharp syllables would otherwise leave the final limiter work to do, and the mix short of its
+// loudness.
+export function tame(voice, sr, crest = 11) {
+  const B = Math.round(sr * BLOCK);
+  const p = [];
+  for (let i = 0; i + B <= voice.length; i += B) {
+    let s = 0;
+    for (let j = i; j < i + B; j++) s += voice[j] * voice[j];
+    p.push(s / B);
+  }
+  const top = Math.max(...p, 1e-12);
+  const talk = p.filter((x) => x > top * 1e-4);
+  const thr = Math.sqrt(talk.reduce((s, x) => s + x, 0) / Math.max(1, talk.length)) * 10 ** (crest / 20);
+  const n = voice.length;
+  const A = Math.max(1, Math.round(sr * 0.002));
+  // the gain each sample needs, its lowest over the next A samples (a deque of rising minima), then averaged over A:
+  // every average includes the gain the sample itself needs, so no peak gets through
+  const need = Float64Array.from(voice, (x) => Math.min(1, thr / Math.max(Math.abs(x), 1e-12)));
+  const low = new Float64Array(n);
+  const q = new Int32Array(n);
+  let [head, tail] = [0, 0];
+  for (let i = n - 1; i >= 0; i--) {
+    while (tail > head && need[q[tail - 1]] >= need[i]) tail--;
+    q[tail++] = i;
+    while (q[head] > i + A - 1) head++;
+    low[i] = need[q[head]];
+  }
+  const out = new Float32Array(n);
+  const rel = 1 - Math.exp(-1 / (0.06 * sr));
+  // the A values before the start count as 1
+  let [sum, g] = [A, 1];
+  for (let i = 0; i < n; i++) {
+    sum += low[i] - (i >= A ? low[i - A] : 1);
+    const want = sum / A;
+    g = want < g ? want : g + (want - g) * rel;
+    out[i] = voice[i] * g;
+  }
+  return out;
+}
+
 // where the low end of a song comes in: the first 5 ms block at which the music below 100 Hz rises 15 dB above the
 // half second before and stays up; to check that a song's beat is where the cut expects it
 export function lowEndEntry(x, sr) {

@@ -2,8 +2,9 @@
 // Films the live room at https://jeffrey-groneberg.de/ and cuts it into the hero at the top of the profile README:
 // assets/room.gif, an 840×470 advert that loops, and assets/room-still.jpg, its poster for visitors who prefer reduced
 // motion. With --video it makes the LinkedIn video instead: the same room in its own, shorter cut at 1920×1080 and
-// 60 fps, where GRIMBYTE, the robot in the PC, greets the viewer and explains the page in his own voice and words, with
-// captions that pop up as he speaks, over a synthwave track in the public domain (MUSIC) whose beat the cuts follow.
+// 60 fps, where GRIMBYTE, the robot in the PC, greets the viewer and explains the page in his own words and a robot's
+// voice, with captions that pop up as he speaks, over a synthwave track in the public domain (MUSIC) whose beat the
+// cuts follow.
 // It is written to $TMPDIR/room-gif/video/jeffrey-groneberg-room.mp4, with the captions as an .srt beside it, and is
 // not part of the repository. --video=vertical makes the same video at 1080×1920 for Reels, Shorts and TikTok
 // (…/room-gif/vertical/jeffrey-groneberg-room-vertical.mp4), every shot placed for a portrait screen and its text kept
@@ -13,8 +14,8 @@
 // install is found through `npm root -g`, or set NODE_PATH to the node_modules that has it), and ffmpeg, gifski and
 // exiftool on PATH (brew install ffmpeg gifski exiftool). The GRIMBYTE scene runs AGENT.EXE's language model on the
 // graphics card (WebGPU), so it needs a computer with a GPU, and it downloads the model (about 1.1 GB) into a fresh
-// browser profile on every run. The video's voice is the one Chrome speaks GRIMBYTE's lines with on a Mac (Apple's
-// AVSpeechSynthesizer, through say.swift), so the video is made on a Mac with Xcode's command line tools (swiftc).
+// browser profile on every run. The video's voice is made by voice.py (Kokoro, an open-source speech model, with a
+// robot effect), which uv runs with its own Python and packages (brew install uv); it fetches the model once.
 //
 //   node scripts/room-gif/make.mjs                    film, compose and encode
 //   node scripts/room-gif/make.mjs compose encode     again from the last run's frames (kept in $TMPDIR/room-gif)
@@ -24,14 +25,15 @@
 //   node scripts/room-gif/make.mjs --video sound encode   a video's sound again (voice and music), without new frames
 //
 // Each scene opens the room in a fresh browser profile, silent: the room starts with both sound switches off under
-// automation, and warp.js stubs speech (for the video's call, with a stand-in that times GRIMBYTE's line by his real
-// voice, which is rendered to a file, never played). The HUD's buttons are hidden; the name block stays. warp.js slows
-// the page's clock down while a scene is filmed, so every frame is taken at its exact moment however long the machine
-// needs to draw it; a scene struck by lightning is filmed again, and one with a script error or a failed file stops the
-// run. Before anything is filmed, every caption, the question and GRIMBYTE's lines are checked against the live site's
-// own words, and GRIMBYTE's answer goes on screen only if it restates the résumé's highlights in their own words
-// (answer.mjs; node --test scripts/room-gif/answer.test.mjs tests that check). The video's music is fetched once into
-// its work folder and mixed under his voice by music.mjs (node --test scripts/room-gif/music.test.mjs tests the mix).
+// automation, and warp.js stubs speech (for the video's call, with a stand-in that times GRIMBYTE's line by his voice
+// in the video, which is rendered to a file, never played). The HUD's buttons are hidden; the name block stays.
+// warp.js slows the page's clock down while a scene is filmed, so every frame is taken at its exact moment however long
+// the machine needs to draw it; a scene struck by lightning is filmed again, and one with a script error or a failed
+// file stops the run. Before anything is filmed, every caption, the question and GRIMBYTE's lines are checked against
+// the live site's own words, and GRIMBYTE's answer goes on screen only if it restates the résumé's highlights in their
+// own words (answer.mjs; node --test scripts/room-gif/answer.test.mjs tests that check). The video's music is fetched
+// once into its work folder and mixed under his voice by music.mjs (node --test scripts/room-gif/music.test.mjs tests
+// the mix).
 
 import fs from "node:fs";
 import os from "node:os";
@@ -43,7 +45,7 @@ import { spawn, spawnSync, execFileSync } from "node:child_process";
 import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 import { answerProblems } from "./answer.mjs";
-import { mix, lowEndEntry } from "./music.mjs";
+import { mix, lowEndEntry, tame } from "./music.mjs";
 
 const argv = process.argv.slice(2);
 // --video: the 16:9 video; --video=vertical: the 9:16 one, for Reels, Shorts and TikTok
@@ -295,76 +297,82 @@ const sweep = () => {
 };
 
 // ------------------------------------------------------------------ GRIMBYTE's voice (the video)
-// say.swift, built once into WORK, renders an utterance the way Chrome on a Mac speaks it (content/browser/speech/
-// tts_mac.mm): through AVSpeechSynthesizer with the page's voice; a rate under 1 scales AVSpeech's default rate (0.5),
-// one over 1 its headroom up to 4, and the pitch is the pitch multiplier. Every rendering is kept in WORK/voice.
+// voice.py says his lines with Kokoro (hexgrad/Kokoro-82M, an open-source speech model under Apache 2.0, in the voice
+// GRIM.voice) and makes him a robot: the WORLD vocoder says them again with a flatter, buzzier pitch, a ring modulator
+// hums and a short comb is the PC's metal box. uv runs it with its own Python and packages. Not the voice the site
+// gives him on a Mac (Apple's Fred): Apple's licence allows its system voices for personal, non-commercial use only,
+// and a video is published. Every rendering is kept in WORK/voice, under its text, the voice and voice.py itself.
+const GRIM = { voice: "am_michael", speed: 1 };
 let grim = null;
 function grimVoice() {
   if (grim) return grim;
-  if (process.platform !== "darwin") die("the video's voice is the Mac's own (AVSpeechSynthesizer): make the video on a Mac");
-  needTools("swiftc");
-  const src = path.join(HERE, "say.swift");
-  const bin = path.join(WORK, "say");
-  if (!fs.existsSync(bin) || fs.statSync(bin).mtimeMs < fs.statSync(src).mtimeMs) {
-    log("voice: building say.swift");
-    fs.mkdirSync(WORK, { recursive: true });
-    execFileSync("swiftc", ["-O", "-o", bin, src], { stdio: "inherit" });
-  }
-  const list = JSON.parse(execFileSync(bin, ["--voices"], { encoding: "utf8" }));
+  needTools("uv");
+  const src = path.join(HERE, "voice.py");
   const dir = path.join(WORK, "voice");
   fs.mkdirSync(dir, { recursive: true });
-  const say = ({ text, voice, rate = 1, pitch = 1, volume = 1 }) => {
-    if (!voice) die(`voice: the page picked no voice for "${text}"`);
-    const r = rate < 1 ? rate * 0.5 : 0.5 + (Math.min(rate - 1, 3) / 3) * 0.5;
-    const key = createHash("sha1").update(JSON.stringify([text, voice, r, pitch, volume])).digest("hex").slice(0, 16);
-    const file = path.join(dir, `${key}.caf`);
-    const meta = path.join(dir, `${key}.json`);
-    if (!fs.existsSync(meta)) {
-      const m = JSON.parse(execFileSync(bin, [voice, String(r), String(pitch), String(volume), file, text], { encoding: "utf8" }));
-      const ms = 1000 * Number(execFileSync("ffprobe", ["-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", file], { encoding: "utf8" }));
-      fs.writeFileSync(meta, JSON.stringify({ text, file, ms, words: m.words }));
-    }
-    return JSON.parse(fs.readFileSync(meta, "utf8"));
+  const code = createHash("sha1").update(fs.readFileSync(src)).digest("hex");
+  const keyOf = (text) => createHash("sha1").update(JSON.stringify([text, GRIM, code])).digest("hex").slice(0, 16);
+  const meta = (text) => path.join(dir, `${keyOf(text)}.json`);
+  // the lines not said yet, in one run (the model loads once)
+  const prepare = (texts) => {
+    const todo = [...new Set(texts)].filter((text) => !fs.existsSync(meta(text)));
+    if (!todo.length) return;
+    log(`voice: ${todo.length} sentence${todo.length > 1 ? "s" : ""} in Kokoro's ${GRIM.voice}, as a robot`);
+    const lines = todo.map((text) => ({ text, ...GRIM, out: path.join(dir, `${keyOf(text)}.wav`) }));
+    const r = spawnSync("uv", ["run", "--quiet", "--script", src], { input: JSON.stringify(lines), encoding: "utf8", maxBuffer: 1 << 26 });
+    if (r.status !== 0) die(`voice: voice.py failed\n${String(r.stderr || r.error?.message || "").trim().split("\n").slice(-12).join("\n")}`);
+    const said = JSON.parse(r.stdout);
+    lines.forEach((l, i) => fs.writeFileSync(meta(l.text), JSON.stringify({ text: l.text, file: l.out, ...said[i] })));
   };
-  return (grim = { list, say });
+  const say = ({ text }) => {
+    prepare([text]);
+    return JSON.parse(fs.readFileSync(meta(text), "utf8"));
+  };
+  // the one voice the stand-in offers the page (warp.js): whichever the page picks, voice.py says it
+  return (grim = { list: [{ name: "GRIMBYTE", lang: "en-US", voiceURI: "grimbyte" }], prepare, say });
 }
 
-// How the page says GRIMBYTE's lines: his voice on this Mac (speech.js castVoices, given the system's voices) and the
-// sentences it speaks one after the other (agent-persona.js speakable, speech.js splitSpeech), in the live site's code
+// The sentences the page says GRIMBYTE's lines in, one after the other (agent-persona.js speakable, speech.js
+// splitSpeech), in the live site's code
 async function grimPlan(page, lines) {
-  return page.evaluate(
-    async ({ voices, lines }) => {
-      const sp = await import("/assets/js/dos/speech.js");
-      const ag = await import("/assets/js/dos/agent-persona.js");
-      const c = sp.castVoices(voices.map((v) => ({ ...v, localService: true, default: false })))[ag.VOICE];
-      const voice = { voice: c.voice?.voiceURI || null, name: c.name, rate: c.rate, pitch: c.pitch, volume: c.volume };
-      return { voice, chunks: Object.fromEntries(Object.entries(lines).map(([id, t]) => [id, sp.splitSpeech(ag.speakable(t))])) };
-    },
-    { voices: grimVoice().list, lines },
-  );
+  return page.evaluate(async (lines) => {
+    const sp = await import("/assets/js/dos/speech.js");
+    const ag = await import("/assets/js/dos/agent-persona.js");
+    return Object.fromEntries(Object.entries(lines).map(([id, t]) => [id, sp.splitSpeech(ag.speakable(t))]));
+  }, lines);
+}
+
+// the live site in a plain browser, to ask its code
+async function withSite(pw, fn) {
+  const browser = await pw.chromium.launch({ channel: "chromium", headless: true, args: ["--mute-audio"] });
+  try {
+    const page = await browser.newPage();
+    await page.goto(SITE, { waitUntil: "load" });
+    return await fn(page);
+  } finally {
+    await browser.close();
+  }
+}
+
+// the sentences of the line GRIMBYTE says on the monitor in the video's call (CALL_VIDEO)
+async function callLine(page) {
+  const line = await page.evaluate((id) => import("/assets/js/pc-calls.js").then((m) => m.LINES.find((l) => l.id === id)), CALL_VIDEO);
+  return (await grimPlan(page, { call: line.say || line.text })).call;
 }
 
 // The voice-over, said and timed: per line, its sentences (as the page splits them) rendered in his voice, each with its
 // words as the captions show them and the moment each is said (s from the sentence's start)
 async function grimLines(pw) {
-  const browser = await pw.chromium.launch({ channel: "chromium", headless: true, args: ["--mute-audio"] });
-  let plan;
-  try {
-    const page = await browser.newPage();
-    await page.goto(SITE, { waitUntil: "load" });
-    plan = await grimPlan(page, Object.fromEntries(Object.entries(VOICE_OVER).map(([id, l]) => [id, l.text])));
-  } finally {
-    await browser.close();
-  }
-  if (plan.voice.name !== "Fred") log(`voice: GRIMBYTE speaks as ${plan.voice.name} on this Mac (the site prefers Fred)`);
+  const plan = await withSite(pw, (page) => grimPlan(page, Object.fromEntries(Object.entries(VOICE_OVER).map(([id, l]) => [id, l.text]))));
+  grimVoice().prepare(Object.values(plan).flat());
   const key = (w) => w.toLowerCase().replace(/[^a-z0-9]/g, "");
   const out = {};
   for (const [id, line] of Object.entries(VOICE_OVER)) {
-    const said = plan.chunks[id];
+    const said = plan[id];
     const shown = line.text.match(/[^.!?]+[.!?]+/g).map((s) => s.trim());
     if (said.length !== shown.length) die(`voice: "${line.text}" is said in ${said.length} sentences but shown in ${shown.length}`);
     out[id] = said.map((text, i) => {
-      const r = grimVoice().say({ text, ...plan.voice });
+      const r = grimVoice().say({ text });
       // each word of the sentence as said, from the voice's own word marks; the captions show the line's own words
       const spans = [...text.matchAll(/\S+/g)].map((m) => [m.index, m.index + m[0].length]);
       const words = shown[i].split(/\s+/);
@@ -374,7 +382,7 @@ async function grimLines(pw) {
       return { file: r.file, ms: r.ms, words: words.map((w, j) => ({ text: w, t: at[j], em: line.em?.[key(w)] || null })) };
     });
   }
-  log(`voice: ${plan.voice.name}, ${Object.values(out).flat().length} sentences`);
+  log(`voice: Kokoro's ${GRIM.voice} as a robot, ${Object.values(out).flat().length} sentences`);
   return out;
 }
 
@@ -617,6 +625,9 @@ const SCENES = {
     // the vertical video's call: the room's right side at its full height (the lantern, his bubble, the monitor)
     const region = VERTICAL ? { x: 1000, y: 3, w: 600, h: 896, k: TALL } : { x: 800, y: 300, w: 800 };
     const voice = VIDEO ? grimVoice() : null;
+    // his line rendered before the room opens (the first rendering takes a while), so the voice is there the moment the
+    // page asks for it
+    if (VIDEO) voice.prepare(await withSite(pw, callLine));
     const room = await openRoom(pw, { dpr: VERTICAL ? 2.4 : framing(region).dpr, take, voice });
     const { page } = room;
     await page.mouse.move(...AWAY);
@@ -624,10 +635,7 @@ const SCENES = {
     await page.waitForTimeout(1500);
     if (VIDEO) {
       await page.keyboard.press("Shift");
-      // his line rendered before he says it, so the voice is there the moment the page asks for it
-      const line = await page.evaluate((id) => import("/assets/js/pc-calls.js").then((m) => m.LINES.find((l) => l.id === id)), CALL_VIDEO);
-      const plan = await grimPlan(page, { call: line.say || line.text });
-      for (const text of plan.chunks.call) voice.say({ text, ...plan.voice });
+      voice.prepare(await callLine(page));
     } else {
       const shot = await page.screenshot({ type: "png" });
       const top = Math.round(3 * room.dpr);
@@ -1473,15 +1481,17 @@ async function soundTrack(E) {
     const raw = execFileSync("ffmpeg", ["-v", "error", ...args, "-i", file, "-f", "f32le", "-ac", String(ch), "-ar", String(SR), "-"], { maxBuffer: 1 << 30 });
     return new Float32Array(raw.buffer.slice(raw.byteOffset, raw.byteOffset + raw.length));
   };
-  const voice = new Float32Array(n);
+  const said = new Float32Array(n);
   for (const v of E.voice) {
     const s = decode(v.file, 1);
     const at = Math.round(v.at * SR);
     const len = Math.min(s.length, Math.round(v.len * SR), n - at);
     // a sentence cut short (the call ended over it) fades out in 15 ms instead of clicking
     const fade = len < s.length ? Math.round(0.015 * SR) : 0;
-    for (let i = 0; i < len; i++) voice[at + i] += s[i] * Math.min(1, (len - i) / (fade || 1));
+    for (let i = 0; i < len; i++) said[at + i] += s[i] * Math.min(1, (len - i) / (fade || 1));
   }
+  // his sharp syllables held near his level, so the final limiter has little to do
+  const voice = tame(said, SR);
   // the song, kept in WORK once fetched; its beat must still come in where the cut expects it
   const song = path.join(WORK, path.basename(new URL(MUSIC.file).pathname));
   if (!fs.existsSync(song)) {
