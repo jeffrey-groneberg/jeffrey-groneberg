@@ -18,7 +18,8 @@
 // clock down while a scene is filmed, so every frame is taken at its exact moment however long the machine needs to
 // draw it; a scene struck by lightning is filmed again, and one with a script error or a failed file stops the run.
 // Before anything is filmed, every caption, the question and GRIMBYTE's call are checked against the live site's own
-// words, and GRIMBYTE's answer goes on screen only if every number in it is in the résumé.
+// words, and GRIMBYTE's answer goes on screen only if it restates the résumé's highlights in their own words (answer.mjs;
+// node --test scripts/room-gif/answer.test.mjs tests that check).
 
 import fs from "node:fs";
 import os from "node:os";
@@ -28,6 +29,7 @@ import { once } from "node:events";
 import { spawn, execFileSync } from "node:child_process";
 import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
+import { answerProblems } from "./answer.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(HERE, "../..");
@@ -564,44 +566,12 @@ const SCENES = {
   },
 };
 
-// GRIMBYTE's answer goes on screen only if it says what the résumé's highlights say, clause by clause: each clause opens
-// with a highlight's value and has no word that highlight doesn't have (his for my, he for I, and word endings aside).
+// GRIMBYTE's answer goes on screen only if each clause restates one of the résumé's highlights (see answer.mjs).
 // Written for QUESTION; another question needs its own check.
 function verifyAnswer(a, text) {
-  const list = text["facts.html"].match(/<ul class="highlights">([\s\S]*?)<\/ul>/)?.[1] || "";
-  const plain = (s) => s.replace(/<[^>]+>/g, "").replace(/&amp;/g, "&").replace(/\s+/g, " ").trim();
-  const highlights = [...list.matchAll(/<li>([\s\S]*?)<\/li>/g)].map((m) => ({ value: plain(m[1].match(/<b>([\s\S]*?)<\/b>/)?.[1] || ""), text: plain(m[1]) }));
-  const SAME = { his: "my", he: "i", him: "me" };
-  const words = (s) =>
-    s
-      .toLowerCase()
-      .replace(/\[\d+\]/g, " ")
-      .replace(/[–—]/g, "-")
-      .replace(/(\d),(\d)/g, "$1$2")
-      .replace(/[()[\],.;:!?"“”]/g, " ")
-      .split(/\s+/)
-      .filter(Boolean)
-      .map((w) => SAME[w] || w.replace(/(ing|ed|es|s)$/, ""));
-  const FILLER = new Set(["a", "an", "the", "and", "of", "in", "for", "at", "to", "with", "have", "ha", "had"]);
-  const why = [];
-  if (a.q !== QUESTION) why.push(`it answers "${a.q}"`);
-  if (a.refused) why.push("it refused");
-  if (!highlights.length) why.push("the résumé's highlights were not found");
-  const body = a.text.replace(/^\s*(?:his|jeffrey(?: groneberg)?'s) highlights (?:include|are)\s*:?\s*/i, "");
-  if (body === a.text) why.push("it doesn't open by naming his highlights");
-  const clauses = body.split(/,\s+(?:and\s+)?(?=\d)|\s+and\s+(?=\d)/).map((c) => c.trim()).filter(Boolean);
-  for (const c of clauses) {
-    const h = highlights.find((x) => x.value && words(c).join(" ").startsWith(words(x.value).join(" ")));
-    if (!h) {
-      why.push(`"${c}" is none of the highlights`);
-      continue;
-    }
-    const known = new Set(words(h.text));
-    const extra = words(c).filter((w) => !known.has(w) && !FILLER.has(w));
-    if (extra.length) why.push(`"${c}" says ${extra.join(", ")}, which its highlight doesn't`);
-  }
+  const why = answerProblems(a, text["facts.html"], QUESTION);
   if (why.length) die(`GRIMBYTE's answer can't go on screen: ${why.join("; ")}\n  ${a.text}`);
-  log(`agent: "${a.text}" (every clause is one of the résumé's highlights)`);
+  log(`agent: "${a.text}" (every clause restates one of the résumé's highlights)`);
 }
 
 // ------------------------------------------------------------------ the cut
