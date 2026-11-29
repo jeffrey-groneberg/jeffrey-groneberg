@@ -159,6 +159,7 @@ function framing({ x, y, w, h = (w * H) / W }, dpr = (2 * W) / w) {
 
 async function openRoom(pw, { dpr, hash = "", view = VIEW, take = 1 }) {
   const profile = fs.mkdtempSync(path.join(os.tmpdir(), "room-gif-profile-"));
+  profiles.add(profile);
   const ctx = await pw.chromium.launchPersistentContext(profile, {
     channel: "chromium",
     headless: true,
@@ -168,6 +169,7 @@ async function openRoom(pw, { dpr, hash = "", view = VIEW, take = 1 }) {
     colorScheme: "dark",
     reducedMotion: "no-preference",
   });
+  if (!process.listeners("exit").includes(sweep)) process.on("exit", sweep);
   // each take its own seed for Math.random, so a take struck by lightning isn't struck again at the same moment
   const seed = (0x5eed2026 + take * 7919) | 0;
   await ctx.addInitScript({ content: `window.__roomgifSeed = ${seed};\n${fs.readFileSync(path.join(HERE, "warp.js"), "utf8")}` });
@@ -196,6 +198,7 @@ async function openRoom(pw, { dpr, hash = "", view = VIEW, take = 1 }) {
     closing = true;
     await ctx.close();
     fs.rmSync(profile, { recursive: true, force: true });
+    profiles.delete(profile);
   };
   // a scene whose page logged a script error or failed to load a file is thrown away, not kept for the cut; one struck
   // by lightning (a full-room flash that reads as a glitch in a GIF) is filmed again
@@ -214,6 +217,18 @@ async function openRoom(pw, { dpr, hash = "", view = VIEW, take = 1 }) {
   return { ctx, page, cdp, problems, close, done, dpr };
 }
 class Struck extends Error {}
+// a run that stops mid-take (a failed check, a timeout, Ctrl-C) still removes its browser profiles and their model. The
+// sweep is added once a browser has started, so it runs after Playwright's own exit handler, which kills the browser.
+const profiles = new Set();
+const sweep = () => {
+  for (const p of profiles) {
+    try {
+      fs.rmSync(p, { recursive: true, force: true, maxRetries: 5 });
+    } catch (e) {
+      console.error(`could not remove the browser profile ${p}: ${e.message}`);
+    }
+  }
+};
 
 // the time code warp.js paints: 32 cells of 4 CSS px, white for 1, the virtual time in tenths of a millisecond
 function readTimecode(png, dpr) {
